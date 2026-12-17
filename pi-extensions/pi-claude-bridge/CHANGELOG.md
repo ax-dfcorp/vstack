@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### TypeScript 7 and `@anthropic-ai/sdk` 1.x
+
+The dev TypeScript moves from 6.0.3 to 7.0.2 (the native compiler) and `@anthropic-ai/sdk` from 0.112.5 to 1.22.0. The bridge imports only types from that package, and the Agent SDK takes it as a peer (`>=0.93.0`) without importing it at run time, so the built `bundle/index.js` and `bundle/connector-inventory.js` are byte-identical to the 0.112.5 / TypeScript 6 build. `@types/node` stays on 24 because Pi runs the bridge on Node 24. Checked 2026-12-17: typecheck clean, unit 688 pass (2 environment skips).
+
 ### Summary model overrides accept a trailing `*`
 
 A `summaryModelOverrides` key ending in `*` now matches every session model id that starts with the rest, so `{"claude-fable-*":{"model":"claude-opus-5-5","effort":"high"}}` keeps Fable summaries on Opus for Fable versions released after the setting was written. An exact key still wins, and among patterns the longest prefix wins. Tests: `tests/unit-one-shot-summary.mjs`.

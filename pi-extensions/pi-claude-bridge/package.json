@@ -215,7 +215,7 @@
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.351",
-    "@anthropic-ai/sdk": "^0.112.5",
+    "@anthropic-ai/sdk": "^1.22.0",
     "cc-session-io": "^0.4.1",
     "change-case": "^5.4.4"
   },
@@ -229,7 +229,7 @@
     "@types/node": "^24.19.5",
     "esbuild": "^0.28.0",
     "tsx": "^4.23.16",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   },
   "scripts": {
     "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent && esbuild src/connector-inventory.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/connector-inventory.js",
