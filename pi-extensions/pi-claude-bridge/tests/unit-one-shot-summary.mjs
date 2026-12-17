@@ -397,6 +397,29 @@ describe("summary model overrides", () => {
 		assert.equal(observed.currents.length, 0);
 	});
 
+	it("matches a trailing-* key against later model versions, with an exact key winning", async () => {
+		writeFileSync(join(agentDir, "claude-bridge.json"), JSON.stringify({
+			provider: { summaryModelOverrides: {
+				"pi-claude/claude-fable-*": { model: "claude-opus-5-5", effort: "high" },
+				"claude-fable-5-1": { model: "claude-fable-5-1" },
+			} },
+		}));
+		const run = async (id) => {
+			const observed = { ...observedState(), currents: [] };
+			globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = routerWith(observed);
+			__testSetSdkQueryFactory((input) => {
+				observed.queries.push(input);
+				return fakeSdkQuery(summaryMessages("## Goal\nsummary"), observed);
+			});
+			await collect(streamClaudeAgentSdk({ ...fable, id }, summaryContext, { cacheRetention: "none", sessionId: "pi-session", reasoning: "medium" }));
+			return observed.queries.map((query) => [query.options.model, query.options.effort]);
+		};
+
+		assert.deepEqual(await run("claude-fable-6-0"), [["claude-opus-5-5", "high"]], "an unreleased Fable version is covered by the pattern");
+		assert.deepEqual(await run("claude-fable-5-1"), [["claude-fable-5-1", "medium"]], "the exact key wins over the pattern");
+		assert.deepEqual(await run("claude-opus-5-5"), [["claude-opus-5-5", "medium"]], "other families are not matched");
+	});
+
 	it("normalizes override values from objects, model-id strings, and JSON text", () => {
 		assert.deepEqual(normalizeSummaryModelOverrides({ "claude-fable-5-1": "claude-opus-5-5" }), { "claude-fable-5-1": { model: "claude-opus-5-5" } });
 		assert.deepEqual(

@@ -52907,10 +52907,22 @@ function applyProviderRegistration(trigger) {
     debug(`${trigger}: registerProvider threw; released stream guard for retry (kept primary):`, err);
   }
 }
+function matchSummaryOverride(target, overrides) {
+  let best;
+  for (const [key, override] of Object.entries(overrides)) {
+    const normalized = normalizeEffortOverrideModelKey(key);
+    if (normalized === target) return override;
+    if (!normalized.endsWith("*")) continue;
+    const prefix = normalized.slice(0, -1);
+    if (!target.startsWith(prefix)) continue;
+    if (!best || prefix.length > best.prefix.length) best = { prefix, override };
+  }
+  return best?.override;
+}
 function resolveSummarySubstitute(model, providerConfig) {
   const target = normalizeEffortOverrideModelKey(model.id);
-  for (const [key, override] of Object.entries(providerConfig?.summaryModelOverrides ?? {})) {
-    if (normalizeEffortOverrideModelKey(key) !== target) continue;
+  const override = matchSummaryOverride(target, providerConfig?.summaryModelOverrides ?? {});
+  if (override) {
     const substituteId = normalizeEffortOverrideModelKey(override.model);
     if (substituteId === target) return void 0;
     const entry = MODELS.find((candidate) => candidate.id === substituteId);

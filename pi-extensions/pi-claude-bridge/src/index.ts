@@ -31,7 +31,7 @@ import { sdkToolName, sessionToolNamingFor, toolNamingEnv, type ToolNaming } fro
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, canInjectSteer, ctx, drainPendingToolCalls, failUndeliveredPendingToolCalls, isTurnContinuation, isUndeliverableToolCall, popContext, rootCtx, stackDepth, pushContext, toolCallDrainCause, undeliveredToolCallResult } from "./query-state.js";
 import { teardownQuery } from "./query-teardown.js";
-import { loadConfig, normalizeEffortLevel, recordProjectTrust, registerExternalConfigResolver, type Config } from "./config.js";
+import { loadConfig, normalizeEffortLevel, recordProjectTrust, registerExternalConfigResolver, type Config, type SummaryModelOverride } from "./config.js";
 import { hasClaudeCredentials } from "./auth-presence.js";
 import { NATIVE_PROVIDER_UNSUPPORTED_MESSAGE, buildNativeProvider, supportsNativeProvider } from "./native-provider.js";
 import { extractAgentsAppend, nativeInstructionSettings } from "./agents-md.js";
@@ -1139,11 +1139,30 @@ interface SummarySubstitute {
 	sessionModel: Model<any>;
 }
 
+/** The summaryModelOverrides entry for a session model: an exact key wins,
+ *  otherwise the longest key ending in `*` whose prefix matches, so
+ *  `claude-fable-*` also covers Fable versions released after it was set. */
+function matchSummaryOverride(
+	target: string,
+	overrides: Record<string, SummaryModelOverride>,
+): SummaryModelOverride | undefined {
+	let best: { prefix: string; override: SummaryModelOverride } | undefined;
+	for (const [key, override] of Object.entries(overrides)) {
+		const normalized = normalizeEffortOverrideModelKey(key);
+		if (normalized === target) return override;
+		if (!normalized.endsWith("*")) continue;
+		const prefix = normalized.slice(0, -1);
+		if (!target.startsWith(prefix)) continue;
+		if (!best || prefix.length > best.prefix.length) best = { prefix, override };
+	}
+	return best?.override;
+}
+
 /** The bridge model configured to write this session model's summaries, if any. */
 function resolveSummarySubstitute(model: Model<any>, providerConfig: Config["provider"] | undefined): SummarySubstitute | undefined {
 	const target = normalizeEffortOverrideModelKey(model.id);
-	for (const [key, override] of Object.entries(providerConfig?.summaryModelOverrides ?? {})) {
-		if (normalizeEffortOverrideModelKey(key) !== target) continue;
+	const override = matchSummaryOverride(target, providerConfig?.summaryModelOverrides ?? {});
+	if (override) {
 		const substituteId = normalizeEffortOverrideModelKey(override.model);
 		if (substituteId === target) return undefined;
 		const entry = MODELS.find((candidate) => candidate.id === substituteId);

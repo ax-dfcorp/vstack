@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Summary model overrides accept a trailing `*`
+
+A `summaryModelOverrides` key ending in `*` now matches every session model id that starts with the rest, so `{"claude-fable-*":{"model":"claude-opus-5-5","effort":"high"}}` keeps Fable summaries on Opus for Fable versions released after the setting was written. An exact key still wins, and among patterns the longest prefix wins. Tests: `tests/unit-one-shot-summary.mjs`.
+
 ### Agent SDK 0.3.332, verified on pi 1.7.0 and Claude Code 2.1.332
 
 The bundled Claude Agent SDK moves from 0.3.330 to 0.3.332, `@anthropic-ai/sdk` to 0.112.5, `cc-session-io` to 0.4.1, `@types/node` to 24.19.4, and the pi dev pins from 1.6.0 to 1.7.0. No bridge source changed. pi 1.7.0's provider and session changes (removed install telemetry, Copilot cache handling, codemode image options) do not touch the bridge's provider path. Checked 2026-11-28: typecheck clean, unit 687 pass (2 environment skips), `tests/int-smoke.sh` 3/3, `tests/int-cache.sh` PASS (99% hit, 4 reuse / 0 rebuild).
