@@ -71,6 +71,14 @@ export interface Config {
 		bareToolNames?: boolean;
 		/** Enable Claude Code fast mode for bridge requests. */
 		fastMode?: boolean;
+		/**
+		 * Start a new session on a young sibling's recorded system prompt (same
+		 * account, folder, model and tools) and deliver the small difference to
+		 * the current append in the first prompt, so the sibling's prompt cache is
+		 * read instead of written again (snapshot-reuse.ts). Default on;
+		 * CLAUDE_BRIDGE_SNAPSHOT_REUSE=0|1 wins.
+		 */
+		snapshotReuse?: boolean;
 		/** Force this Claude Code effort level for every bridge request. */
 		forceEffort?: BridgeEffortLevel;
 		/** Per-model Claude Code effort overrides keyed by model id (e.g. claude-opus-4-8). */
@@ -449,6 +457,8 @@ function managerToConfig(raw: SettingsRecord): Partial<Config> {
 	if (bareToolNames !== undefined) provider.bareToolNames = bareToolNames;
 	const fastMode = boolFrom(raw, "fastMode");
 	if (fastMode !== undefined) provider.fastMode = fastMode;
+	const snapshotReuse = boolFrom(raw, "snapshotReuse");
+	if (snapshotReuse !== undefined) provider.snapshotReuse = snapshotReuse;
 	if (hasOwn(raw, "forceEffort")) {
 		provider.forceEffort = normalizeEffortLevel(raw.forceEffort);
 	}
@@ -573,6 +583,7 @@ const PROVIDER_KEYS = new Set([
 	"modelEffortOverrides",
 	"pathToClaudeCodeExecutable",
 	"sideQuestionModel",
+	"snapshotReuse",
 	"strictMcpConfig",
 	"summaryModelOverrides",
 ]);

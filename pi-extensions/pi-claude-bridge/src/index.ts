@@ -35,6 +35,8 @@ import { loadConfig, normalizeEffortLevel, recordProjectTrust, registerExternalC
 import { hasClaudeCredentials } from "./auth-presence.js";
 import { NATIVE_PROVIDER_UNSUPPORTED_MESSAGE, buildNativeProvider, supportsNativeProvider } from "./native-provider.js";
 import { extractAgentsAppend, nativeInstructionSettings } from "./agents-md.js";
+import { findSnapshotReuse, snapshotReuseEnabled } from "./snapshot-reuse.js";
+import { getProjectDir } from "cc-session-io";
 import { buildPromptContextAppend } from "./prompt-context.js";
 import { jsonSchemaToZodShape, validateAgainstShape } from "./typebox-to-zod.js";
 import { readFileSync as nodeReadFileSync } from "node:fs";
@@ -1994,7 +1996,7 @@ function streamWithContext(model: Model<any>, context: Context, options?: Simple
 	const strictMcpConfigEnabled = !appendSystemPrompt && providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
 	const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : undefined;
-	const { sessionId: resumeSessionId, appendUpdate, nativeInstructions } = syncSharedSession(
+	const { sessionId: resumeSessionId, appendUpdate: syncedAppendUpdate, nativeInstructions, rendersSnapshot } = syncSharedSession(
 		context.messages,
 		cwd,
 		customToolNameToSdk,
@@ -2003,6 +2005,25 @@ function streamWithContext(model: Model<any>, context: Context, options?: Simple
 		isContinuation ? 0 : trailingUserCount(context.messages),
 		systemPromptAppend,
 	);
+	// A launch that records a new system prompt starts on a young sibling's
+	// recorded append when that is the cached one and only small part diffs
+	// separate it from the current text; the diff rides in this prompt below
+	// (snapshot-reuse.ts).
+	let appendUpdate = syncedAppendUpdate;
+	let snapshotAppend = systemPromptAppend;
+	if (rendersSnapshot && systemPromptAppend && !appendUpdate && snapshotReuseEnabled(providerSettings.snapshotReuse)) {
+		const reuse = findSnapshotReuse({
+			projectDir: getProjectDir(cwd, account?.configDir),
+			current: systemPromptAppend,
+			modelId: queryModel.id,
+			toolNames: customToolNameToSdk.values(),
+			...(resumeSessionId ? { excludeSessionIds: [resumeSessionId] } : {}),
+		});
+		if (reuse) {
+			snapshotAppend = reuse.base;
+			appendUpdate = reuse.update;
+		}
+	}
 	// AGENTS.md, project memory, or a skill changed since the CLI recorded this
 	// session's system prompt. The recorded prompt stays frozen (rewriting it
 	// would invalidate the whole conversation's cache); the current text rides
@@ -2058,7 +2079,7 @@ function streamWithContext(model: Model<any>, context: Context, options?: Simple
 		// the SDK as the initialize request's `systemPromptSnapshot`.)
 		systemPrompt: {
 			type: "preset", preset: "claude_code",
-			append: systemPromptAppend ? systemPromptAppend : undefined,
+			append: snapshotAppend ? snapshotAppend : undefined,
 			snapshot: true,
 		},
 		extraArgs,

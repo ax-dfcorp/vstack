@@ -107,6 +107,23 @@ describe("append changes are delivered in the prompt, not by rewriting the snaps
 		assert.equal(next.appendUpdate, undefined);
 	});
 
+	it("keeps the carried snapshot on a full rewrite when the change is a small part diff (the system prompt is cached on its own)", () => {
+		const lines = Array.from({ length: 300 }, (_, i) => `- [Note ${i}](note-${i}.md) — hook ${i}`).join("\n");
+		const BIG_OLD = `# CLAUDE.md\n\n<project_instructions path="/x/AGENTS.md">\nrule\n</project_instructions>\n\n# Project memory\n\n${lines}`;
+		const BIG_NEW = BIG_OLD.replace("hook 150", "hook 150 changed");
+		const first = syncSharedSession([...history(1), { role: "user", content: "second", timestamp: Date.now() }], cwd, undefined, "claude-opus-5", undefined, 1, BIG_OLD);
+		recordSnapshot(first.sessionId, BIG_OLD);
+		__testSetBridgeIntegrityState({ sharedSession: { ...shared(), needsRebuild: true, forceRotate: true, rebuildReason: "session_compact" } });
+		const rebuilt = syncSharedSession([...history(2, "a different first prompt"), { role: "user", content: "third", timestamp: Date.now() }], cwd, undefined, "claude-opus-5", undefined, 1, BIG_NEW);
+		assert.equal(shared().lastSync.covered, 0);
+		assert.equal(rebuilt.appendUpdate?.mode, "diff");
+		assert.equal(rebuilt.appendUpdate?.version, appendVersion(BIG_NEW));
+		assert.match(rebuilt.appendUpdate.block, /hook 150 changed/);
+		assert.equal(rebuilt.rendersSnapshot, undefined, "the carried snapshot is replayed, not rendered again");
+		const path = getSessionPath(rebuilt.sessionId, normalizeProjectPath(cwd), undefined);
+		assert.equal(recordedAppendBlock(lastPromptSnapshot(readSessionRecords(path))), BIG_OLD, "snapshot kept");
+	});
+
 	it("wraps a full update so the model knows it replaces the system prompt copy and every earlier update", () => {
 		const block = formatFullAppendUpdate(NEW);
 		assert.ok(block.startsWith(`<system_prompt_update version="${appendVersion(NEW)}">`));

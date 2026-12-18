@@ -33563,6 +33563,8 @@ function managerToConfig(raw) {
   if (bareToolNames !== void 0) provider.bareToolNames = bareToolNames;
   const fastMode = boolFrom(raw, "fastMode");
   if (fastMode !== void 0) provider.fastMode = fastMode;
+  const snapshotReuse = boolFrom(raw, "snapshotReuse");
+  if (snapshotReuse !== void 0) provider.snapshotReuse = snapshotReuse;
   if (hasOwn(raw, "forceEffort")) {
     provider.forceEffort = normalizeEffortLevel(raw.forceEffort);
   }
@@ -33666,6 +33668,7 @@ var PROVIDER_KEYS = /* @__PURE__ */ new Set([
   "modelEffortOverrides",
   "pathToClaudeCodeExecutable",
   "sideQuestionModel",
+  "snapshotReuse",
   "strictMcpConfig",
   "summaryModelOverrides"
 ]);
@@ -36045,13 +36048,1753 @@ function sanitizeAgentsContent(content) {
   return content.replace(STANDALONE_PI, "environment");
 }
 
+// src/snapshot-reuse.ts
+import { closeSync as closeSync3, openSync as openSync3, readdirSync as readdirSync3, readSync as readSync3, statSync as statSync6 } from "fs";
+import { join as join8 } from "path";
+
+// src/append-update.ts
+import { createHash, randomUUID } from "crypto";
+import { mkdirSync as mkdirSync3, readdirSync as readdirSync2, readFileSync as readFileSync5, renameSync as renameSync2, statSync as statSync3, unlinkSync as unlinkSync2, utimesSync, writeFileSync } from "fs";
+import { join as join6 } from "path";
+var APPEND_UPDATE_TAG = "system_prompt_update";
+var VERSION_HEX = 16;
+var SECTION_DIFF_LIMIT = 0.4;
+var UPDATE_DIFF_LIMIT = 0.5;
+var MAX_DIFF_CELLS = 4e6;
+var STORE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1e3;
+function appendVersion(text) {
+  return createHash("sha256").update(text).digest("hex").slice(0, VERSION_HEX);
+}
+var FULL_HEADER = "The project instructions, project memory index, and skills appended to the system prompt have changed on disk. The current full text follows. It replaces the copy in the system prompt and every earlier system_prompt_update.";
+var DIFF_HEADER = "Parts of the project instructions, project memory index, or skills appended to the system prompt have changed on disk. Below are only the changes, relative to the text as you last received it: the system prompt with every earlier system_prompt_update applied. Apply them to that text. Every part not listed below is unchanged. A `modified` part is a unified diff whose line numbers count from the first line of that part; `replaced` and `added` parts give the part's full new text, and an `added` part follows every other part; a `removed` part no longer exists.";
+function formatFullAppendUpdate(text) {
+  return [`<${APPEND_UPDATE_TAG} version="${appendVersion(text)}">`, FULL_HEADER, "", text, `</${APPEND_UPDATE_TAG}>`].join("\n");
+}
+var PROJECT_INSTRUCTIONS_OPEN = /^<project_instructions path="([^"]*)">$/;
+var SKILLS_START = "The following skills provide specialized instructions";
+var TOOL_GUIDANCE_OPEN = "<pi_tool_guidance>";
+function splitAppendSections(text) {
+  const lines = text.split("\n");
+  const sections = [];
+  const startsSection = (line) => PROJECT_INSTRUCTIONS_OPEN.test(line) || line === "# Project memory" || line.startsWith(SKILLS_START) || line === TOOL_GUIDANCE_OPEN || line.startsWith("<forwarded_pi_context");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    let key;
+    let end = -1;
+    const open = PROJECT_INSTRUCTIONS_OPEN.exec(line);
+    if (open) {
+      key = `project_instructions path="${open[1]}"`;
+      end = lines.indexOf("</project_instructions>", i + 1);
+    } else if (line === "# Project memory") {
+      key = "project_memory";
+      end = i;
+      while (end + 1 < lines.length && !startsSection(lines[end + 1])) end++;
+    } else if (line.startsWith(SKILLS_START)) {
+      key = "skills";
+      end = lines.findIndex((candidate, index) => index > i && candidate.trimEnd().endsWith("</available_skills>"));
+    } else if (line === TOOL_GUIDANCE_OPEN) {
+      key = "pi_tool_guidance";
+      end = lines.indexOf("</pi_tool_guidance>", i + 1);
+    } else if (line.startsWith("<forwarded_pi_context")) {
+      key = "forwarded_pi_context";
+      end = lines.indexOf("</forwarded_pi_context>", i + 1);
+    }
+    if (key === void 0) {
+      if (sections.length === 0) sections.push({ key: "preamble", lines: [] });
+      sections[sections.length - 1].lines.push(line);
+      i++;
+      continue;
+    }
+    if (end < 0) return void 0;
+    if (sections.some((section) => section.key === key)) return void 0;
+    sections.push({ key, lines: lines.slice(i, end + 1) });
+    i = end + 1;
+  }
+  if (sections.map((section) => section.lines.join("\n")).join("\n") !== text) return void 0;
+  return sections;
+}
+function diffLines(oldLines, newLines) {
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) suffix++;
+  const a = oldLines.slice(prefix, oldLines.length - suffix);
+  const b = newLines.slice(prefix, newLines.length - suffix);
+  if ((a.length + 1) * (b.length + 1) > MAX_DIFF_CELLS) return void 0;
+  const width = b.length + 1;
+  const table = new Uint32Array((a.length + 1) * width);
+  for (let x4 = a.length - 1; x4 >= 0; x4--) {
+    for (let y3 = b.length - 1; y3 >= 0; y3--) {
+      table[x4 * width + y3] = a[x4] === b[y3] ? table[(x4 + 1) * width + y3 + 1] + 1 : Math.max(table[(x4 + 1) * width + y3], table[x4 * width + y3 + 1]);
+    }
+  }
+  const ops = [];
+  for (let k = 0; k < prefix; k++) ops.push({ kind: " ", line: oldLines[k], oldIndex: k, newIndex: k });
+  let x2 = 0;
+  let y2 = 0;
+  while (x2 < a.length || y2 < b.length) {
+    if (x2 < a.length && y2 < b.length && a[x2] === b[y2]) {
+      ops.push({ kind: " ", line: a[x2], oldIndex: prefix + x2, newIndex: prefix + y2 });
+      x2++;
+      y2++;
+    } else if (x2 < a.length && (y2 === b.length || table[(x2 + 1) * width + y2] >= table[x2 * width + y2 + 1])) {
+      ops.push({ kind: "-", line: a[x2], oldIndex: prefix + x2, newIndex: prefix + y2 });
+      x2++;
+    } else {
+      ops.push({ kind: "+", line: b[y2], oldIndex: prefix + x2, newIndex: prefix + y2 });
+      y2++;
+    }
+  }
+  for (let k = 0; k < suffix; k++) {
+    ops.push({ kind: " ", line: oldLines[oldLines.length - suffix + k], oldIndex: oldLines.length - suffix + k, newIndex: newLines.length - suffix + k });
+  }
+  return ops;
+}
+var HEADING = /^#{1,6} \S/;
+function unifiedHunks(oldLines, newLines, context = 1) {
+  const ops = diffLines(oldLines, newLines);
+  if (!ops) return void 0;
+  const changed = ops.map((op, index) => op.kind === " " ? -1 : index).filter((index) => index >= 0);
+  if (changed.length === 0) return "";
+  const hunks = [];
+  for (const index of changed) {
+    const start = Math.max(0, index - context);
+    const end = Math.min(ops.length - 1, index + context);
+    const last = hunks[hunks.length - 1];
+    if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+    else hunks.push([start, end]);
+  }
+  const out = [];
+  for (const [start, end] of hunks) {
+    const slice = ops.slice(start, end + 1);
+    const oldCount = slice.filter((op) => op.kind !== "+").length;
+    const newCount = slice.filter((op) => op.kind !== "-").length;
+    const oldStart = slice[0].oldIndex + (oldCount > 0 ? 1 : 0);
+    const newStart = slice[0].newIndex + (newCount > 0 ? 1 : 0);
+    let heading = "";
+    for (let k = slice[0].oldIndex - 1; k >= 0; k--) {
+      if (HEADING.test(oldLines[k])) {
+        heading = ` ${oldLines[k]}`;
+        break;
+      }
+    }
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${heading}`);
+    for (const op of slice) out.push(`${op.kind}${op.line}`);
+  }
+  return out.join("\n");
+}
+function withoutTrailingBlankLines(lines) {
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === "") end--;
+  return lines.slice(0, end).join("\n");
+}
+function buildAppendUpdate(baseline, current) {
+  const full = () => ({ block: formatFullAppendUpdate(current), mode: "full" });
+  if (baseline === void 0) return full();
+  const before = splitAppendSections(baseline);
+  const after = splitAppendSections(current);
+  if (!before || !after) return full();
+  const beforeKeys = before.map((section) => section.key);
+  const afterKeys = after.map((section) => section.key);
+  if (beforeKeys.length > afterKeys.length || beforeKeys.some((key, index) => key !== afterKeys[index])) return full();
+  if (afterKeys.some((key) => key.includes("'"))) return full();
+  const previous = new Map(before.map((section) => [section.key, section]));
+  const parts = [];
+  for (const section of after) {
+    const old = previous.get(section.key);
+    previous.delete(section.key);
+    const text = section.lines.join("\n");
+    if (!old) {
+      parts.push(`<part name='${section.key}' change="added">
+${text}
+</part>`);
+      continue;
+    }
+    if (old.lines.join("\n") === text) continue;
+    if (afterKeys.length > beforeKeys.length && section.key === beforeKeys[beforeKeys.length - 1] && withoutTrailingBlankLines(old.lines) === withoutTrailingBlankLines(section.lines)) continue;
+    const hunks = unifiedHunks(old.lines, section.lines);
+    if (text.includes("</part>") || hunks !== void 0 && hunks.includes("</part>")) return full();
+    if (hunks === void 0 || hunks.length > text.length * SECTION_DIFF_LIMIT) {
+      parts.push(`<part name='${section.key}' change="replaced">
+${text}
+</part>`);
+    } else {
+      parts.push(`<part name='${section.key}' change="modified">
+${hunks}
+</part>`);
+    }
+  }
+  for (const key of previous.keys()) parts.push(`<part name='${key}' change="removed"></part>`);
+  if (parts.length === 0) return full();
+  const body = parts.join("\n\n");
+  if (body.length > current.length * UPDATE_DIFF_LIMIT) return full();
+  return {
+    block: [`<${APPEND_UPDATE_TAG} version="${appendVersion(current)}">`, DIFF_HEADER, "", body, `</${APPEND_UPDATE_TAG}>`].join("\n"),
+    mode: "diff"
+  };
+}
+function parseAppendUpdateBlock(text) {
+  const open = text.lastIndexOf(`<${APPEND_UPDATE_TAG}`);
+  if (open < 0) return void 0;
+  const headerEnd = text.indexOf(">", open);
+  const close = text.indexOf(`
+</${APPEND_UPDATE_TAG}>`, headerEnd);
+  if (headerEnd < 0 || close < 0) return void 0;
+  const version2 = /version="([0-9a-f]+)"/.exec(text.slice(open, headerEnd))?.[1];
+  const body = text.slice(headerEnd + 2, close);
+  const split2 = body.indexOf("\n\n");
+  if (split2 < 0) return { ...version2 ? { version: version2 } : {} };
+  const header = body.slice(0, split2);
+  if (header === FULL_HEADER || !version2 && /current full text follows/.test(header)) {
+    const fullText = body.slice(split2 + 2);
+    if (version2 && appendVersion(fullText) !== version2) return { version: version2 };
+    return { ...version2 ? { version: version2 } : {}, fullText };
+  }
+  return { ...version2 ? { version: version2 } : {} };
+}
+function appendBaselineDir() {
+  return join6(piUserDir(), "claude-bridge-append-versions");
+}
+function storeAppendVersion(text, dir = appendBaselineDir()) {
+  const version2 = appendVersion(text);
+  const path = join6(dir, `${version2}.txt`);
+  try {
+    mkdirSync3(dir, { recursive: true });
+    try {
+      statSync3(path);
+      const now = /* @__PURE__ */ new Date();
+      utimesSync(path, now, now);
+      return;
+    } catch {
+    }
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, text, "utf8");
+    renameSync2(temporary, path);
+    const cutoff = Date.now() - STORE_MAX_AGE_MS;
+    for (const name of readdirSync2(dir)) {
+      const entry = join6(dir, name);
+      try {
+        if (statSync3(entry).mtimeMs < cutoff) unlinkSync2(entry);
+      } catch {
+      }
+    }
+  } catch (error51) {
+    debug("storeAppendVersion failed:", error51);
+  }
+}
+function loadAppendVersion(version2, dir = appendBaselineDir()) {
+  const path = join6(dir, `${version2}.txt`);
+  try {
+    const text = readFileSync5(path, "utf8");
+    if (appendVersion(text) !== version2) return void 0;
+    const now = /* @__PURE__ */ new Date();
+    try {
+      utimesSync(path, now, now);
+    } catch {
+    }
+    return text;
+  } catch {
+    return void 0;
+  }
+}
+
+// node_modules/cc-session-io/dist/chunk-7CZW35GM.js
+import { randomUUID as randomUUID2 } from "crypto";
+import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync2, appendFileSync as appendFileSync3, existsSync as existsSync5, rmSync as rmSync2 } from "fs";
+import { dirname as dirname5 } from "path";
+import { readFileSync as readFileSync6 } from "fs";
+import { realpathSync as realpathSync3 } from "fs";
+import { homedir as homedir3 } from "os";
+import { join as join7 } from "path";
+function parseJsonl(content) {
+  return content.split("\n").filter((line) => line.trim()).map(parseRecord);
+}
+function parseJsonlFile(path) {
+  return parseJsonl(readFileSync6(path, "utf-8"));
+}
+function parseRecord(line) {
+  const raw = JSON.parse(line);
+  if (raw.type === "user") return raw;
+  if (raw.type === "assistant") return raw;
+  return raw;
+}
+function serializeRecord(record2) {
+  return JSON.stringify(record2);
+}
+var MAX_SANITIZED_LENGTH = 200;
+function getClaudeDir(claudeDir) {
+  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join7(homedir3(), ".claude");
+}
+function normalizeProjectPath(projectPath) {
+  try {
+    return realpathSync3(projectPath).normalize("NFC");
+  } catch {
+    return projectPath.normalize("NFC");
+  }
+}
+function projectPathToHash(projectPath) {
+  const sanitized = projectPath.replace(/[^a-zA-Z0-9]/g, "-");
+  if (sanitized.length <= MAX_SANITIZED_LENGTH) return sanitized;
+  let h = 0;
+  for (let i = 0; i < projectPath.length; i++)
+    h = (h << 5) - h + projectPath.charCodeAt(i) | 0;
+  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${Math.abs(h).toString(36)}`;
+}
+function getProjectDir(projectPath, claudeDir) {
+  return join7(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
+}
+function getSessionPath(sessionId, projectPath, claudeDir) {
+  return join7(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
+}
+function repairToolPairing(messages) {
+  return repairWithOrigin(messages).messages;
+}
+function repairWithOrigin(messages) {
+  const result = [];
+  const origin = [];
+  let pending = null;
+  const synthetic = (id) => ({
+    type: "tool_result",
+    tool_use_id: id,
+    content: "[no tool result recorded]",
+    is_error: true
+  });
+  const flushPending = () => {
+    if (pending && pending.size > 0) {
+      result.push({ role: "user", content: [...pending].map(synthetic) });
+      origin.push(null);
+    }
+    pending = null;
+  };
+  for (const [index, msg] of messages.entries()) {
+    if (msg.role === "assistant") {
+      flushPending();
+      const ids = /* @__PURE__ */ new Set();
+      if (Array.isArray(msg.content)) {
+        for (const b of msg.content) {
+          if (b.type === "tool_use" && typeof b.id === "string") ids.add(b.id);
+        }
+      }
+      result.push(msg);
+      origin.push(index);
+      pending = ids.size > 0 ? ids : null;
+      continue;
+    }
+    const blocks = Array.isArray(msg.content) ? msg.content : null;
+    const hasToolResults = blocks?.some((b) => b.type === "tool_result") ?? false;
+    if (!pending && !hasToolResults) {
+      result.push(msg);
+      origin.push(index);
+      continue;
+    }
+    const input = blocks ?? (typeof msg.content === "string" && msg.content ? [{ type: "text", text: msg.content }] : []);
+    const provided = /* @__PURE__ */ new Set();
+    const kept = input.filter((b) => {
+      if (b.type !== "tool_result") return true;
+      if (pending?.has(b.tool_use_id)) {
+        provided.add(b.tool_use_id);
+        return true;
+      }
+      return false;
+    });
+    if (pending) {
+      const missing = [...pending].filter((id) => !provided.has(id)).map(synthetic);
+      kept.unshift(...missing);
+      pending = null;
+    }
+    if (kept.length === 0) {
+      if (result.length === 0) {
+        result.push({ role: "user", content: [{ type: "text", text: "[orphaned tool result removed]" }] });
+        origin.push(null);
+      }
+      continue;
+    }
+    result.push({ ...msg, content: kept });
+    origin.push(index);
+  }
+  flushPending();
+  return { messages: result, origin };
+}
+var ADJECTIVES = [
+  "ancient",
+  "bold",
+  "bright",
+  "calm",
+  "clever",
+  "cool",
+  "crimson",
+  "daring",
+  "eager",
+  "fast",
+  "fierce",
+  "gentle",
+  "golden",
+  "happy",
+  "hidden",
+  "iron",
+  "keen",
+  "lively",
+  "mighty",
+  "nimble",
+  "pale",
+  "proud",
+  "quick",
+  "rapid",
+  "sharp",
+  "silent",
+  "smooth",
+  "steady",
+  "swift",
+  "vivid",
+  "warm",
+  "wild"
+];
+var NOUNS = [
+  "arrow",
+  "badge",
+  "beacon",
+  "blade",
+  "brook",
+  "castle",
+  "cedar",
+  "cloud",
+  "comet",
+  "crest",
+  "dawn",
+  "drift",
+  "eagle",
+  "ember",
+  "falcon",
+  "flame",
+  "forge",
+  "gale",
+  "grove",
+  "harbor",
+  "hawk",
+  "jade",
+  "kettle",
+  "lance",
+  "maple",
+  "marsh",
+  "needle",
+  "oak",
+  "pearl",
+  "pine",
+  "ridge",
+  "river",
+  "rune",
+  "sage",
+  "shade",
+  "spark",
+  "stone",
+  "thorn",
+  "tower",
+  "wave"
+];
+function pick(arr) {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+function generateSlug() {
+  return `${pick(ADJECTIVES)}-${pick(ADJECTIVES)}-${pick(NOUNS)}`;
+}
+function syntheticMessageId() {
+  return `msg_syn_${randomUUID2().replace(/-/g, "").slice(0, 24)}`;
+}
+function syntheticRequestId() {
+  return `req_syn_${randomUUID2().replace(/-/g, "").slice(0, 24)}`;
+}
+var Session = class {
+  sessionId;
+  projectPath;
+  jsonlPath;
+  _records = [];
+  _pendingRecords = [];
+  _lastUuid = null;
+  _slug;
+  _cwd;
+  _version;
+  _gitBranch;
+  _model;
+  _fileExists;
+  /** Epoch ms of the latest record Claude Code could resume from. It resumes
+   *  from the one stamped latest, so every new record must come after it. */
+  _latestTimestamp;
+  constructor(opts) {
+    this.sessionId = opts.sessionId;
+    this.projectPath = opts.projectPath;
+    this.jsonlPath = opts.jsonlPath;
+    this._slug = opts.slug ?? generateSlug();
+    this._cwd = opts.cwd ?? opts.projectPath;
+    this._version = opts.version ?? "2.1.83";
+    this._gitBranch = opts.gitBranch ?? "HEAD";
+    this._model = opts.model ?? "claude-sonnet-4-6";
+    this._records = opts.records ?? [];
+    this._fileExists = opts.fileExists ?? false;
+    this._latestTimestamp = this._records.reduce((t, r) => Math.max(t, resumeTimestamp(r)), -Infinity);
+    for (let i = this._records.length - 1; i >= 0; i--) {
+      const r = this._records[i];
+      if (r.type === "user" || r.type === "assistant" || r.type === "attachment") {
+        this._lastUuid = r.uuid;
+        break;
+      }
+    }
+  }
+  /** All records (existing + pending). */
+  get records() {
+    return [...this._records, ...this._pendingRecords];
+  }
+  /** Only user and assistant message records. */
+  get messages() {
+    return this.records.filter(
+      (r) => r.type === "user" || r.type === "assistant"
+    );
+  }
+  /** Only attachment records — Claude Code's injected context (`@file`
+   *  expansions, skill listings, task reminders). */
+  get attachments() {
+    return this.records.filter((r) => r.type === "attachment");
+  }
+  /** Now, or just after the latest record if that is later. Ties count as
+   *  earlier: Claude Code resumes from the first of two equal timestamps. */
+  stamp() {
+    this._latestTimestamp = Math.max(Date.now(), this._latestTimestamp + 1);
+    return new Date(this._latestTimestamp).toISOString();
+  }
+  baseFields() {
+    const uuid3 = randomUUID2();
+    const record2 = {
+      uuid: uuid3,
+      parentUuid: this._lastUuid,
+      sessionId: this.sessionId,
+      timestamp: this.stamp(),
+      isSidechain: false,
+      cwd: this._cwd,
+      userType: "external",
+      version: this._version,
+      gitBranch: this._gitBranch,
+      slug: this._slug,
+      entrypoint: "cli"
+    };
+    this._lastUuid = uuid3;
+    return record2;
+  }
+  /** Add a user message, as plain text or content blocks. Returns its uuid. */
+  addUserMessage(content) {
+    if (Array.isArray(content) && content.length === 0) {
+      throw new Error("addUserMessage: content array is empty; Anthropic rejects empty message content");
+    }
+    const base = this.baseFields();
+    const record2 = {
+      type: "user",
+      ...base,
+      message: { role: "user", content }
+    };
+    this._pendingRecords.push(record2);
+    return base.uuid;
+  }
+  /**
+   * Append a record verbatim. The escape hatch for record types this library
+   * does not model — `queue-operation`, `last-prompt`, anything a future Claude
+   * Code release adds — and for carrying records from one session into another.
+   *
+   * Dangerous because nothing is synthesized or checked beyond `sessionId` and
+   * the parent link: the shape is whatever you pass, and Claude Code will read
+   * it back. `sessionId` is overwritten with this session's, since a record
+   * claiming another session is never what a caller wants. The record does not
+   * join the uuid chain, so a following message still parents to the last real
+   * message.
+   *
+   * The one guard is on `parentUuid`, because that is the failure that does not
+   * announce itself: a dangling parent makes Claude Code resume with empty
+   * context and answer confidently from nothing.
+   *
+   * The record's own `timestamp` is kept. If Claude Code could resume from it
+   * (a user, assistant, attachment, or system record), records added after it
+   * are stamped later still, even if that puts them in the future.
+   *
+   * Carrying an *attachment* into another session should use `addAttachment`
+   * instead: this method does not advance the chain, so an attachment appended
+   * through it becomes a leaf the next message skips over.
+   */
+  dangerousAppendRecord(record2, opts) {
+    const parentUuid = opts?.parentUuid !== void 0 ? opts.parentUuid : record2.parentUuid;
+    if (parentUuid != null) {
+      const known = this.records.some((r) => r.uuid === parentUuid);
+      if (!known) {
+        throw new Error(
+          `dangerousAppendRecord: parentUuid ${parentUuid} is not a record in this session; a dangling parent makes Claude Code resume with empty context`
+        );
+      }
+    }
+    this._pendingRecords.push({
+      ...record2,
+      ...parentUuid !== void 0 ? { parentUuid } : {},
+      sessionId: this.sessionId
+    });
+    this._latestTimestamp = Math.max(this._latestTimestamp, resumeTimestamp(record2));
+  }
+  /**
+   * Add an attachment record. `parentUuid` defaults to the record this session
+   * would currently chain from; pass it explicitly when re-attaching a record
+   * carried over from another session, where the message it belongs to has been
+   * given a new uuid. Returns the new record's uuid.
+   *
+   * Attachments are links in the uuid chain, not leaves hanging off it: the
+   * record that follows one parents to the attachment, so this advances the
+   * chain exactly as the message methods do. Measured across 605 real sessions —
+   * 3,526 records chain through an attachment, none skip it.
+   */
+  addAttachment(attachment, opts) {
+    const uuid3 = randomUUID2();
+    const record2 = {
+      type: "attachment",
+      attachment,
+      uuid: uuid3,
+      parentUuid: opts?.parentUuid !== void 0 ? opts.parentUuid : this._lastUuid,
+      sessionId: this.sessionId,
+      timestamp: this.stamp(),
+      isSidechain: false,
+      cwd: this._cwd,
+      userType: "external",
+      version: this._version,
+      gitBranch: this._gitBranch,
+      slug: this._slug,
+      entrypoint: "cli"
+    };
+    this.dangerousAppendRecord(record2);
+    this._lastUuid = uuid3;
+    return uuid3;
+  }
+  /** Add an assistant message with the given content blocks. Returns its uuid. */
+  addAssistantMessage(content, opts) {
+    const base = this.baseFields();
+    const hasToolUse2 = content.some((b) => b.type === "tool_use");
+    const payload = {
+      id: syntheticMessageId(),
+      type: "message",
+      role: "assistant",
+      model: opts?.model ?? this._model,
+      content,
+      stop_reason: opts?.stopReason ?? (hasToolUse2 ? "tool_use" : "end_turn"),
+      stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 }
+    };
+    const record2 = {
+      type: "assistant",
+      ...base,
+      requestId: syntheticRequestId(),
+      message: payload
+    };
+    this._pendingRecords.push(record2);
+    return base.uuid;
+  }
+  /** Add a user message containing tool results. Returns its uuid. */
+  addToolResults(results) {
+    const base = this.baseFields();
+    const record2 = {
+      type: "user",
+      ...base,
+      message: {
+        role: "user",
+        content: results.map((r) => ({
+          type: "tool_result",
+          tool_use_id: r.toolUseId,
+          content: r.content,
+          ...r.isError ? { is_error: true } : {}
+        }))
+      }
+    };
+    this._pendingRecords.push(record2);
+    return base.uuid;
+  }
+  /** Add a user message of tool_result blocks, written exactly as given — key
+   *  order included, which a prompt-cache match depends on. Returns its uuid. */
+  addToolResultBlocks(blocks) {
+    const base = this.baseFields();
+    const record2 = {
+      type: "user",
+      ...base,
+      message: { role: "user", content: blocks }
+    };
+    this._pendingRecords.push(record2);
+    return base.uuid;
+  }
+  /**
+   * Convenience: add a complete tool call round-trip.
+   * Creates assistant tool_use message, user tool_result message,
+   * and optionally a final assistant text response.
+   */
+  addToolCalls(calls, opts) {
+    const toolUseBlocks = calls.map((c2) => ({
+      type: "tool_use",
+      id: `toolu_syn_${randomUUID2().replace(/-/g, "").slice(0, 20)}`,
+      name: c2.name,
+      input: c2.input
+    }));
+    this.addAssistantMessage(toolUseBlocks, { model: opts?.model, stopReason: "tool_use" });
+    this.addToolResults(
+      calls.map((c2, i) => ({
+        toolUseId: toolUseBlocks[i].id,
+        content: c2.result,
+        isError: c2.isError
+      }))
+    );
+    if (opts?.response) {
+      this.addAssistantMessage(opts.response, { model: opts?.model });
+    }
+  }
+  /**
+   * Import an array of Anthropic API-shaped messages, dispatching each to the
+   * appropriate internal method based on role and content type.
+   */
+  importMessages(messages, opts) {
+    const { messages: repaired, origin } = repairWithOrigin(messages);
+    const following = /* @__PURE__ */ new Map();
+    for (const a of opts?.attachments ?? []) {
+      if (a.afterIndex < 0 || a.afterIndex >= messages.length) {
+        console.warn(
+          `importMessages: attachment afterIndex ${a.afterIndex} is out of range (${messages.length} messages); not emitted`
+        );
+        continue;
+      }
+      const list = following.get(a.afterIndex);
+      if (list) list.push(a);
+      else following.set(a.afterIndex, [a]);
+    }
+    const floor = this._latestTimestamp;
+    const first = this._pendingRecords.length;
+    for (const [i, msg] of repaired.entries()) {
+      if (msg.role === "assistant") {
+        const content = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : msg.content;
+        this.addAssistantMessage(content);
+      } else {
+        if (typeof msg.content === "string") {
+          this.addUserMessage(msg.content);
+        } else {
+          const toolResults = msg.content.filter(
+            (b) => b.type === "tool_result"
+          );
+          const rest = msg.content.filter(
+            (b) => b.type !== "tool_result"
+          );
+          if (toolResults.length > 0) {
+            this.addToolResults(toolResults.map((r) => ({
+              toolUseId: r.tool_use_id,
+              content: r.content,
+              isError: r.is_error
+            })));
+          }
+          if (rest.length > 0) this.addUserMessage(rest);
+        }
+      }
+      const src = origin[i];
+      if (src !== null) {
+        for (const a of following.get(src) ?? []) this.addAttachment(a.attachment);
+      }
+    }
+    const added = this._pendingRecords.slice(first);
+    if (added.length === 0) return;
+    let t = Math.max(floor + 1, Date.now() - added.length + 1);
+    for (const r of added) r.timestamp = new Date(t++).toISOString();
+    this._latestTimestamp = t - 1;
+  }
+  /**
+   * Reset this session to empty state and delete any on-disk artifacts.
+   * The sessionId and jsonlPath are preserved so subsequent writes reuse them.
+   */
+  clear() {
+    this._records = [];
+    this._pendingRecords = [];
+    this._lastUuid = null;
+    this._latestTimestamp = -Infinity;
+    this._fileExists = false;
+    removeSessionFiles(this.jsonlPath);
+  }
+  /** Write pending records to disk. Creates the file/directory if needed. */
+  save() {
+    if (this._pendingRecords.length === 0) return;
+    const dir = dirname5(this.jsonlPath);
+    if (!existsSync5(dir)) {
+      mkdirSync4(dir, { recursive: true });
+    }
+    const data = this._pendingRecords.map((r) => serializeRecord(r) + "\n").join("");
+    if (this._fileExists) {
+      appendFileSync3(this.jsonlPath, data, "utf-8");
+    } else {
+      writeFileSync2(this.jsonlPath, data, "utf-8");
+      this._fileExists = true;
+    }
+    this._records.push(...this._pendingRecords);
+    this._pendingRecords = [];
+  }
+};
+var TRANSCRIPT_TYPES = /* @__PURE__ */ new Set(["user", "assistant", "attachment", "system"]);
+function resumeTimestamp(record2) {
+  if (!TRANSCRIPT_TYPES.has(record2.type)) return -Infinity;
+  const t = Date.parse(record2.timestamp);
+  return Number.isNaN(t) ? -Infinity : t;
+}
+function removeSessionFiles(jsonlPath) {
+  rmSync2(jsonlPath, { force: true });
+  const companionDir = jsonlPath.endsWith(".jsonl") ? jsonlPath.slice(0, -".jsonl".length) : jsonlPath;
+  rmSync2(companionDir, { recursive: true, force: true });
+}
+function deleteSession(sessionId, projectPath, claudeDir) {
+  const normalized = normalizeProjectPath(projectPath);
+  const jsonlPath = getSessionPath(sessionId, normalized, claudeDir);
+  removeSessionFiles(jsonlPath);
+}
+function createSession(opts) {
+  const sessionId = opts.sessionId ?? randomUUID2();
+  const projectPath = normalizeProjectPath(opts.projectPath);
+  const jsonlPath = getSessionPath(sessionId, projectPath, opts.claudeDir);
+  return new Session({
+    sessionId,
+    projectPath,
+    jsonlPath,
+    cwd: opts.cwd ? normalizeProjectPath(opts.cwd) : projectPath,
+    version: opts.version,
+    gitBranch: opts.gitBranch,
+    model: opts.model
+  });
+}
+function openSession(opts) {
+  const projectPath = normalizeProjectPath(opts.projectPath);
+  const jsonlPath = getSessionPath(opts.sessionId, projectPath, opts.claudeDir);
+  return readSession(jsonlPath, projectPath);
+}
+function readSession(jsonlPath, projectPath) {
+  const records = parseJsonlFile(jsonlPath);
+  const firstMsg = records.find((r) => r.type === "user" || r.type === "assistant");
+  const sessionId = firstMsg?.sessionId ?? "";
+  const resolvedProjectPath = projectPath ?? firstMsg?.cwd ?? "";
+  return new Session({
+    sessionId,
+    projectPath: resolvedProjectPath,
+    jsonlPath,
+    slug: firstMsg?.slug,
+    cwd: firstMsg?.cwd,
+    version: firstMsg?.version,
+    gitBranch: firstMsg?.gitBranch,
+    records,
+    fileExists: true
+  });
+}
+
+// src/session-persistence.ts
+import { createHash as createHash2, randomUUID as randomUUID3 } from "crypto";
+import { appendFileSync as appendFileSync4, readFileSync as readFileSync7, realpathSync as realpathSync4, statSync as statSync5 } from "fs";
+import { resolve as pathResolve } from "path";
+
+// src/transcript-context.ts
+import * as piAi from "@earendil-works/pi-ai";
+function hasSystemMessage(messages) {
+  return messages.some((message) => message.role === "system");
+}
+function withoutSystemMessages(messages) {
+  return hasSystemMessage(messages) ? messages.filter((message) => message.role !== "system") : messages;
+}
+function toLegacyContext(context) {
+  const raw = context;
+  if (!hasSystemMessage(raw.messages)) return raw;
+  const replay = piAi;
+  if (typeof replay.getCurrentSystemPrompt !== "function" || typeof replay.getCurrentTools !== "function") {
+    throw new Error("pi-claude-bridge: the host sent system messages but its pi-ai has no transcript replay helpers");
+  }
+  const systemPrompt = replay.getCurrentSystemPrompt(raw.messages) || raw.systemPrompt;
+  const tools = replay.getCurrentTools(raw.messages);
+  return {
+    ...systemPrompt ? { systemPrompt } : {},
+    ...tools.length > 0 ? { tools } : raw.tools ? { tools: raw.tools } : {},
+    messages: withoutSystemMessages(raw.messages)
+  };
+}
+
+// src/session-verify.ts
+import { closeSync as closeSync2, openSync as openSync2, readSync as readSync2, statSync as statSync4 } from "fs";
+import { StringDecoder } from "node:string_decoder";
+function forEachJsonlLine(path, onLine) {
+  const fd2 = openSync2(path, "r");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  try {
+    for (; ; ) {
+      const bytesRead = readSync2(fd2, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      pending += decoder.write(buffer.subarray(0, bytesRead));
+      let start = 0;
+      for (; ; ) {
+        const newline = pending.indexOf("\n", start);
+        if (newline < 0) {
+          pending = pending.slice(start);
+          break;
+        }
+        const line = pending.slice(start, newline);
+        onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+        start = newline + 1;
+      }
+    }
+    pending += decoder.end();
+    if (pending.length > 0) onLine(pending.endsWith("\r") ? pending.slice(0, -1) : pending);
+  } finally {
+    closeSync2(fd2);
+  }
+}
+function summarizeJsonl(path) {
+  const summary = { count: 0 };
+  forEachJsonlLine(path, (line) => {
+    if (!line.trim()) return;
+    summary.count += 1;
+    if (summary.firstLine === void 0) summary.firstLine = line;
+    summary.lastLine = line;
+  });
+  return summary;
+}
+function verifyWrittenSession(jsonlPath, expectedSessionId, expectedRecordCount) {
+  const warnings = [];
+  let st2;
+  try {
+    st2 = statSync4(jsonlPath);
+  } catch (e) {
+    warnings.push(`file missing after save \u2014 path=${jsonlPath} err=${e.message}`);
+    return warnings;
+  }
+  let summary;
+  try {
+    summary = summarizeJsonl(jsonlPath);
+  } catch (e) {
+    warnings.push(`file unreadable \u2014 path=${jsonlPath} size=${st2.size} err=${e.message}`);
+    return warnings;
+  }
+  if (summary.count !== expectedRecordCount) {
+    warnings.push(`record count mismatch \u2014 expected=${expectedRecordCount} actual=${summary.count} path=${jsonlPath} bytes=${st2.size}`);
+    return warnings;
+  }
+  try {
+    const firstRec = JSON.parse(summary.firstLine ?? "");
+    const lastRec = JSON.parse(summary.lastLine ?? "");
+    if (firstRec.sessionId !== expectedSessionId || lastRec.sessionId !== expectedSessionId) {
+      warnings.push(`sessionId drift \u2014 expected=${expectedSessionId} first=${firstRec.sessionId} last=${lastRec.sessionId}`);
+    }
+  } catch (e) {
+    warnings.push(`malformed JSONL \u2014 path=${jsonlPath} err=${e.message}`);
+  }
+  return warnings;
+}
+
+// src/session-persistence.ts
+var BRIDGE_SESSION_CUSTOM_TYPE = "claude-bridge-session";
+function fingerprintMessages(messages) {
+  const normalized = messages.map((message) => {
+    if (message.role === "assistant") {
+      return {
+        role: message.role,
+        provider: message.provider,
+        model: message.model,
+        content: message.content
+      };
+    }
+    return message;
+  });
+  return createHash2("sha256").update(JSON.stringify(normalized)).digest("hex");
+}
+function readBuiltSessionContext(sessionManager) {
+  const built = typeof sessionManager?.buildSessionContext === "function" ? sessionManager.buildSessionContext() : void 0;
+  return Array.isArray(built?.messages) ? { messages: withoutSystemMessages(built.messages) } : void 0;
+}
+function piContextLength(sessionManager) {
+  return readBuiltSessionContext(sessionManager)?.messages.length;
+}
+function latestPersistedBridgeSession(sessionManager) {
+  const entries = typeof sessionManager?.getEntries === "function" ? sessionManager.getEntries() : [];
+  if (!Array.isArray(entries)) return void 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.type !== "custom" || entry.customType !== BRIDGE_SESSION_CUSTOM_TYPE) continue;
+    const data = entry.data;
+    if (!data || typeof data.sessionId !== "string" || typeof data.cursor !== "number" || typeof data.cwd !== "string" || typeof data.fingerprint !== "string") continue;
+    return data;
+  }
+  return void 0;
+}
+function readPersistedToolNaming(sessionManager) {
+  return persistedToolNaming(latestPersistedBridgeSession(sessionManager));
+}
+var PROMPT_SNAPSHOT_ATTACHMENT = "prompt_snapshot";
+function readSessionRecords(jsonlPath) {
+  let text;
+  try {
+    text = readFileSync7(jsonlPath, "utf8");
+  } catch {
+    return void 0;
+  }
+  const records = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      records.push(JSON.parse(line));
+    } catch {
+    }
+  }
+  return records;
+}
+function lastPromptSnapshot(records) {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record2 = records[i];
+    if (record2?.type === "attachment" && record2.attachment?.type === PROMPT_SNAPSHOT_ATTACHMENT) return record2.attachment;
+  }
+  return void 0;
+}
+var BRIDGE_APPEND_MARKERS = ["# CLAUDE.md", "# Project memory", "The following skills provide specialized instructions"];
+function recordedAppendBlock(snapshot) {
+  const blocks = snapshot?.systemPrompt;
+  if (!Array.isArray(blocks)) return void 0;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (typeof block === "string" && BRIDGE_APPEND_MARKERS.some((marker) => block.includes(marker))) return block;
+  }
+  return void 0;
+}
+function nativeInstructionFiles(records) {
+  const loaded = /* @__PURE__ */ new Set();
+  for (const record2 of records) {
+    if (record2?.type !== "attachment" || record2.attachment?.type !== "instructions") continue;
+    const attachment = record2.attachment;
+    if (attachment.changed !== true) loaded.clear();
+    for (const file2 of Array.isArray(attachment.files) ? attachment.files : []) {
+      if (typeof file2?.path === "string") loaded.add(file2.path);
+    }
+    for (const path of Array.isArray(attachment.removed) ? attachment.removed : []) {
+      if (typeof path === "string") loaded.delete(path);
+    }
+  }
+  return loaded;
+}
+var nativeInstructionsBySession = /* @__PURE__ */ new Map();
+function sessionHasNativeInstructions(jsonlPath, records) {
+  const cached2 = nativeInstructionsBySession.get(jsonlPath);
+  if (cached2 !== void 0) return cached2;
+  const read = records ?? readSessionRecords(jsonlPath);
+  if (!read) return false;
+  const present = nativeInstructionFiles(read).size > 0;
+  nativeInstructionsBySession.set(jsonlPath, present);
+  return present;
+}
+var appendDeliveries = /* @__PURE__ */ new Map();
+function deliveredAppendBaseline(records) {
+  let snapshotIndex = -1;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record2 = records[i];
+    if (record2?.type === "attachment" && record2.attachment?.type === PROMPT_SNAPSHOT_ATTACHMENT) {
+      snapshotIndex = i;
+      break;
+    }
+  }
+  if (snapshotIndex < 0) return null;
+  const block = recordedAppendBlock(records[snapshotIndex].attachment);
+  if (block === void 0) return null;
+  for (let i = records.length - 1; i > snapshotIndex; i--) {
+    const record2 = records[i];
+    if (record2?.type !== "user") continue;
+    const text = leadingRecordText(record2.message?.content);
+    if (!text.startsWith(`<${APPEND_UPDATE_TAG}`)) continue;
+    const delivered = parseAppendUpdateBlock(text);
+    if (!delivered) continue;
+    if (delivered.fullText !== void 0) return { version: appendVersion(delivered.fullText), text: delivered.fullText };
+    if (delivered.version) return { version: delivered.version, text: loadAppendVersion(delivered.version) };
+    return { version: void 0, text: void 0 };
+  }
+  let launchSnapshot = snapshotIndex;
+  for (let i = snapshotIndex - 1; i >= 0; i--) {
+    const record2 = records[i];
+    if (record2?.type === "user") break;
+    if (record2?.type === "attachment" && record2.attachment?.type === PROMPT_SNAPSHOT_ATTACHMENT) {
+      if (JSON.stringify(record2.attachment.systemPrompt) !== JSON.stringify(records[snapshotIndex].attachment?.systemPrompt)) break;
+      launchSnapshot = i;
+    }
+  }
+  for (let i = launchSnapshot - 1; i >= 0; i--) {
+    const record2 = records[i];
+    if (record2?.type === "assistant") break;
+    if (record2?.type !== "user") continue;
+    const text = leadingRecordText(record2.message?.content);
+    if (!text.startsWith(`<${APPEND_UPDATE_TAG}`)) break;
+    const delivered = parseAppendUpdateBlock(text);
+    if (!delivered) break;
+    if (delivered.fullText !== void 0) return { version: appendVersion(delivered.fullText), text: delivered.fullText };
+    if (delivered.version) return { version: delivered.version, text: loadAppendVersion(delivered.version) };
+    break;
+  }
+  return { version: appendVersion(block), text: block };
+}
+var KEEP_SNAPSHOT_MAX_UPDATE_SHARE = 0.15;
+function pendingAppendUpdate(jsonlPath, appendText) {
+  if (!appendText) return void 0;
+  let state = appendDeliveries.get(jsonlPath);
+  if (!state || state.pending) {
+    const records = readSessionRecords(jsonlPath);
+    state = { baseline: records ? deliveredAppendBaseline(records) : null };
+    appendDeliveries.set(jsonlPath, state);
+  }
+  if (!state.baseline) return void 0;
+  const version2 = appendVersion(appendText);
+  if (state.baseline.version === version2) return void 0;
+  const { block, mode } = buildAppendUpdate(state.baseline.text, appendText);
+  if (mode === "diff") storeAppendVersion(appendText);
+  state.pending = { version: version2, text: appendText };
+  debug(`pendingAppendUpdate: AGENTS.md, project memory, or skills changed since the model last received them; delivering a ${mode} update (${block.length} of ${appendText.length} chars) in the prompt`);
+  return { block, mode, version: version2, jsonlPath };
+}
+function confirmAppendUpdate(update) {
+  const state = appendDeliveries.get(update.jsonlPath);
+  if (!state?.pending || state.pending.version !== update.version) return;
+  state.baseline = { version: state.pending.version, text: state.pending.text };
+  state.pending = void 0;
+}
+function refreshSnapshotAppend(snapshot, appendText) {
+  const blocks = snapshot.systemPrompt;
+  if (!Array.isArray(blocks) || !appendText) return void 0;
+  let index = -1;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (typeof block !== "string") continue;
+    if (BRIDGE_APPEND_MARKERS.some((marker) => block.includes(marker))) {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) return void 0;
+  if (blocks[index] === appendText) return void 0;
+  const next = [...blocks];
+  next[index] = appendText;
+  return { ...snapshot, systemPrompt: next };
+}
+var ensuredAppend = /* @__PURE__ */ new Map();
+var pendingCleanStartAudit;
+function takePendingCleanStartAudit() {
+  const audit = pendingCleanStartAudit;
+  pendingCleanStartAudit = void 0;
+  return audit;
+}
+function syncAudit(path, detail, customToolNameToSdk, systemPromptAppend) {
+  const tools = customToolNameToSdk ? new Set(customToolNameToSdk.values()).size : void 0;
+  return {
+    path,
+    ...detail,
+    ...tools !== void 0 ? { tools } : {},
+    ...systemPromptAppend ? { appendDigest: createHash2("sha256").update(systemPromptAppend).digest("hex").slice(0, 12) } : {},
+    at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function ensurePromptSnapshotAppend(jsonlPath, sessionId, appendText) {
+  if (!appendText) return;
+  const key = `${jsonlPath}`;
+  const digest2 = createHash2("sha256").update(appendText).digest("hex");
+  if (ensuredAppend.get(key) === digest2) return;
+  const records = readSessionRecords(jsonlPath);
+  if (!records) return;
+  const snapshot = lastPromptSnapshot(records);
+  if (!snapshot) {
+    ensuredAppend.set(key, digest2);
+    return;
+  }
+  const refreshed = refreshSnapshotAppend(snapshot, appendText);
+  if (refreshed) {
+    const ok2 = appendPromptSnapshotRecord(jsonlPath, sessionId, refreshed);
+    debug(`ensurePromptSnapshotAppend: ${ok2 ? "refreshed" : "FAILED to refresh"} the recorded append block for ${sessionId.slice(0, 8)} (AGENTS.md or skills changed)`);
+    if (!ok2) return;
+  }
+  ensuredAppend.set(key, digest2);
+}
+function verifyRecordChain(jsonlPath) {
+  const records = readSessionRecords(jsonlPath);
+  if (!records) return "unreadable";
+  const seen = /* @__PURE__ */ new Set();
+  let chained = 0;
+  for (const record2 of records) {
+    if (record2.type !== "user" && record2.type !== "assistant" && record2.type !== "attachment") continue;
+    if (record2.isSidechain === true) continue;
+    if (typeof record2.uuid !== "string") return `record without uuid (${record2.type})`;
+    const parent = record2.parentUuid;
+    if (parent != null) {
+      if (!seen.has(parent)) return `dangling parent ${String(parent).slice(0, 8)} on ${record2.type} ${record2.uuid.slice(0, 8)}`;
+    } else if (chained > 0) {
+      return `second chain root at ${record2.type} ${record2.uuid.slice(0, 8)}`;
+    }
+    seen.add(record2.uuid);
+    chained++;
+  }
+  return void 0;
+}
+function leadingRecordText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const first = content.find((b) => b && b.type === "text" && typeof b.text === "string");
+  return first ? first.text : "";
+}
+function recordText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+}
+function toolResultIds2(content) {
+  if (!Array.isArray(content)) return [];
+  return content.filter((b) => b && b.type === "tool_result" && typeof b.tool_use_id === "string").map((b) => b.tool_use_id);
+}
+function sameSet(left, right) {
+  if (left.length !== right.length) return false;
+  const set3 = new Set(left);
+  return right.every((id) => set3.has(id));
+}
+function alignNativePrefix(records, messages) {
+  let best = { recordCount: 0, messageCount: 0 };
+  const ids = /* @__PURE__ */ new Map();
+  let r = 0;
+  let openToolCalls = false;
+  const nextMessageRecord = () => {
+    while (r < records.length && records[r]?.type !== "user" && records[r]?.type !== "assistant") r++;
+    return r;
+  };
+  for (let p = 0; p < messages.length; p++) {
+    const msg = messages[p];
+    if (msg.role === "user") {
+      nextMessageRecord();
+      const rec = records[r];
+      if (!rec || rec.type !== "user" || toolResultIds2(rec.message?.content).length > 0) break;
+      const piText = recordText(msg.content).trim();
+      const ccText = recordText(rec.message?.content);
+      if (piText.length === 0 || !ccText.includes(piText)) break;
+      r++;
+    } else if (msg.role === "assistant") {
+      nextMessageRecord();
+      const first = records[r];
+      if (!first || first.type !== "assistant") break;
+      const messageId = first.message?.id;
+      const toolUses2 = [];
+      let consumed = 0;
+      while (r < records.length) {
+        const rec = records[r];
+        if (rec.type !== "assistant") break;
+        if (consumed > 0 && (!messageId || rec.message?.id !== messageId)) break;
+        for (const block of Array.isArray(rec.message?.content) ? rec.message.content : []) {
+          if (block?.type === "tool_use" && typeof block.id === "string") toolUses2.push(block.id);
+        }
+        consumed++;
+        r++;
+      }
+      const piCalls = (Array.isArray(msg.content) ? msg.content : []).filter((b) => b?.type === "toolCall" && typeof b.id === "string").map((b) => sanitizeToolId(b.id, ids));
+      if (!sameSet(piCalls, toolUses2)) break;
+      openToolCalls = piCalls.length > 0;
+    } else if (msg.role === "toolResult") {
+      const pending = /* @__PURE__ */ new Set();
+      let q = p;
+      for (; q < messages.length && messages[q].role === "toolResult"; q++) {
+        pending.add(sanitizeToolId(messages[q].toolCallId, ids));
+      }
+      let ok2 = true;
+      while (pending.size > 0) {
+        nextMessageRecord();
+        const rec = records[r];
+        const found = rec && rec.type === "user" ? toolResultIds2(rec.message?.content) : [];
+        if (found.length === 0 || !found.every((id) => pending.has(id))) {
+          ok2 = false;
+          break;
+        }
+        for (const id of found) pending.delete(id);
+        r++;
+      }
+      if (!ok2) break;
+      p = q - 1;
+      openToolCalls = false;
+    } else {
+      break;
+    }
+    const next = messages[p + 1];
+    if (msg.role !== "user" && !openToolCalls && (next === void 0 || next.role === "user")) best = { recordCount: r, messageCount: p + 1 };
+  }
+  return best;
+}
+function appendPromptSnapshotRecord(jsonlPath, sessionId, attachment) {
+  try {
+    const text = readFileSync7(jsonlPath, "utf8");
+    const lines = text.split("\n").filter((line) => line.trim().length > 0);
+    let parentUuid = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let candidate;
+      try {
+        candidate = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      if ((candidate.type === "user" || candidate.type === "assistant" || candidate.type === "attachment") && typeof candidate.uuid === "string" && !candidate.isSidechain) {
+        parentUuid = candidate.uuid;
+        break;
+      }
+    }
+    if (parentUuid === null && lines.length > 0) {
+      debug("appendPromptSnapshotRecord: no chained record to parent to; skipping");
+      return false;
+    }
+    const record2 = {
+      parentUuid,
+      isSidechain: false,
+      attachment,
+      type: "attachment",
+      uuid: randomUUID3(),
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      sessionId
+    };
+    appendFileSync4(jsonlPath, `${text.endsWith("\n") || text.length === 0 ? "" : "\n"}${JSON.stringify(record2)}
+`, "utf8");
+    return true;
+  } catch (error51) {
+    debug("appendPromptSnapshotRecord failed:", error51);
+    return false;
+  }
+}
+function claudeSessionExists(sessionId, cwd, claudeConfigDir) {
+  try {
+    const session = openSession({ sessionId, projectPath: cwd, claudeDir: claudeConfigDir });
+    statSync5(session.jsonlPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function canonicalize(p) {
+  if (!p) return void 0;
+  try {
+    return realpathSync4.native(p);
+  } catch {
+    return pathResolve(p);
+  }
+}
+function shouldRestorePersistedBridgeEntry(persisted, currentPiSessionId, currentCwd) {
+  if (!persisted.piSessionId) return "missing piSessionId";
+  if (currentPiSessionId && persisted.piSessionId !== currentPiSessionId) {
+    return `piSessionId mismatch (persisted=${persisted.piSessionId} current=${currentPiSessionId})`;
+  }
+  if (currentCwd && canonicalize(persisted.cwd) !== canonicalize(currentCwd)) {
+    return `cwd mismatch (persisted=${persisted.cwd} current=${currentCwd})`;
+  }
+  return void 0;
+}
+function restoreSharedSessionFromPi(ctx2) {
+  const persisted = latestPersistedBridgeSession(ctx2.sessionManager);
+  if (!persisted) return;
+  const currentPiSessionId = typeof ctx2.sessionManager?.getSessionId === "function" ? ctx2.sessionManager.getSessionId() : void 0;
+  const currentCwd = typeof ctx2.sessionManager?.getCwd === "function" ? ctx2.sessionManager.getCwd() : ctx2.cwd;
+  const rejection = shouldRestorePersistedBridgeEntry(persisted, currentPiSessionId, currentCwd);
+  if (rejection) {
+    debug(`restoreSharedSession: ${rejection} \u2014 forcing rebuild`);
+    return;
+  }
+  const built = readBuiltSessionContext(ctx2.sessionManager);
+  if (!built) return;
+  const cursor = Math.max(0, Math.min(persisted.cursor, built.messages.length));
+  const fingerprint = fingerprintMessages(built.messages.slice(0, cursor));
+  if (fingerprint !== persisted.fingerprint) {
+    debug(`restoreSharedSession: fingerprint mismatch for ${persisted.sessionId.slice(0, 8)}`);
+    return;
+  }
+  if (!claudeSessionExists(persisted.sessionId, persisted.cwd, persisted.claudeConfigDir)) {
+    debug(`restoreSharedSession: Claude session missing for ${persisted.sessionId.slice(0, 8)}`);
+    return;
+  }
+  setSharedSession({
+    sessionId: persisted.sessionId,
+    cursor,
+    cwd: persisted.cwd,
+    ...persisted.accountProfileId ? { accountProfileId: persisted.accountProfileId } : {},
+    ...persisted.claudeConfigDir ? { claudeConfigDir: persisted.claudeConfigDir } : {}
+  });
+  debug(`restoreSharedSession: restored ${persisted.sessionId.slice(0, 8)}, cursor=${cursor}`);
+}
+var scheduledPersistenceTimers = /* @__PURE__ */ new Set();
+function cancelScheduledSessionPersistence() {
+  for (const timer of scheduledPersistenceTimers) clearTimeout(timer);
+  scheduledPersistenceTimers.clear();
+}
+function schedulePersistSharedSession(ctxLike) {
+  if (!extensionApi || !sharedSession || !ctxLike?.sessionManager) return;
+  const sessionManager = ctxLike.sessionManager;
+  const snapshot = { ...sharedSession };
+  const naming = sessionToolNaming;
+  const timer = setTimeout(() => {
+    scheduledPersistenceTimers.delete(timer);
+    try {
+      const built = readBuiltSessionContext(sessionManager);
+      if (!built) return;
+      const cursor = Math.max(0, Math.min(snapshot.cursor, built.messages.length));
+      const data = {
+        ...snapshot,
+        cursor,
+        fingerprint: fingerprintMessages(built.messages.slice(0, cursor)),
+        piSessionId: typeof sessionManager?.getSessionId === "function" ? sessionManager.getSessionId() : void 0,
+        ...naming ? { toolNaming: naming } : {},
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      extensionApi?.appendEntry(BRIDGE_SESSION_CUSTOM_TYPE, data);
+      debug(`persistSharedSession: saved ${data.sessionId.slice(0, 8)}, cursor=${data.cursor}`);
+    } catch (error51) {
+      debug("persistSharedSession failed:", error51);
+    }
+  }, 0);
+  scheduledPersistenceTimers.add(timer);
+  timer.unref?.();
+}
+function convertAndImportMessages(session, messages, customToolNameToSdk, cwd) {
+  const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, customToolNameToSdk);
+  debug(`convertAndImportMessages: ${messages.length} pi msgs \u2192 ${anthropicMessages.length} anthropic msgs`);
+  debug(`convertAndImportMessages: imported roles:`, anthropicMessages.map((m, i) => {
+    const c2 = m.content;
+    if (typeof c2 === "string") return `[${i}]${m.role}:text`;
+    if (Array.isArray(c2)) return `[${i}]${m.role}:${c2.map((b) => b.type).join("+")}`;
+    return `[${i}]${m.role}:?`;
+  }).join(" "));
+  if (sanitizedIds.size > 0) {
+    debug(
+      `convertAndImportMessages: sanitized ${sanitizedIds.size} tool IDs:`,
+      [...sanitizedIds.entries()].map(([orig, clean]) => orig === clean ? orig : `${orig}\u2192${clean}`).join(", ")
+    );
+  }
+  const recoveredToolResults = recoverLaterToolResults(anthropicMessages);
+  if (recoveredToolResults.length > 0) {
+    debug(
+      `convertAndImportMessages: recovered ${recoveredToolResults.length} later tool result(s) for original parallel batch`,
+      recoveredToolResults.map((item) => item.id).join(", ")
+    );
+  }
+  const missingToolResults = findUnpairedToolUses(anthropicMessages);
+  if (missingToolResults.length > 0) insertLostToolResultPlaceholders(anthropicMessages, missingToolResults);
+  const repaired = repairToolPairing(anthropicMessages);
+  if (missingToolResults.length > 0) {
+    reportSyntheticToolResultRepair(missingToolResults, {
+      cwd,
+      messageCount: messages.length,
+      anthropicMessageCount: anthropicMessages.length,
+      sessionId: session.sessionId,
+      jsonlPath: session.jsonlPath
+    });
+  }
+  if (repaired.length !== anthropicMessages.length) {
+    debug(`convertAndImportMessages: repairToolPairing ${anthropicMessages.length} \u2192 ${repaired.length} msgs`);
+  }
+  if (repaired.length) session.importMessages(repaired);
+}
+function verifyWrittenSession2(jsonlPath, expectedSessionId, expectedRecordCount, cwd, claudeConfigDir) {
+  const warnings = verifyWrittenSession(jsonlPath, expectedSessionId, expectedRecordCount);
+  for (const msg of warnings) {
+    debug(`WARNING session verify: ${msg}`);
+    piUI?.notify(
+      `Session file issue: ${msg}
+cwd=${cwd} realpath=${safeRealpath(cwd)} CLAUDE_CONFIG_DIR=${claudeConfigDir ?? "(unset)"}
+Please copy and paste this message into a new issue at https://github.com/elidickinson/pi-claude-bridge/issues/new` + (DEBUG ? ` and attach ${DEBUG_LOG_PATH}` : ` (rerun with CLAUDE_BRIDGE_DEBUG=1 to capture a debug log)`),
+      "warning"
+    );
+    diagDump("session_verify_fail", { msg, jsonlPath, cwd, realpath: safeRealpath(cwd), claudeConfigDir: claudeConfigDir ?? null });
+  }
+}
+function safeRealpath(p) {
+  try {
+    return realpathSync4(p);
+  } catch (e) {
+    return `<failed: ${e.message}>`;
+  }
+}
+function debugSessionPaths(label, cwd, jsonlPath, claudeConfigDir) {
+  const realCwd = safeRealpath(cwd);
+  let fileSize = null;
+  let fileExists = false;
+  try {
+    const st2 = statSync5(jsonlPath);
+    fileExists = true;
+    fileSize = st2.size;
+  } catch {
+  }
+  debug(`${label}: cwd=${cwd}`);
+  if (realCwd !== cwd) debug(`${label}: realpath(cwd)=${realCwd} (DIFFERS \u2014 symlink-resolved path is what CC SDK uses)`);
+  debug(`${label}: jsonlPath=${jsonlPath}`);
+  debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
+  debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeConfigDir ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
+}
+function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account, dropTrailing = 1, systemPromptAppend) {
+  const priorMessages = messages.slice(0, messages.length - dropTrailing);
+  const accountProfileId = account?.accountProfileId;
+  const claudeConfigDir = account?.claudeConfigDir;
+  const sameAccount = Boolean(
+    sharedSession && sharedSession.accountProfileId === accountProfileId && sharedSession.claudeConfigDir === claudeConfigDir
+  );
+  if (sharedSession && sameAccount && !sharedSession.needsRebuild) {
+    const missed = priorMessages.slice(sharedSession.cursor);
+    const trailingAssistantOnly = missed.length === 1 && missed[0].role === "assistant";
+    if (missed.length === 0 || trailingAssistantOnly) {
+      const jsonlPath = getSessionPath(sharedSession.sessionId, normalizeProjectPath(cwd), claudeConfigDir);
+      const appendUpdate2 = pendingAppendUpdate(jsonlPath, systemPromptAppend);
+      const nativeInstructions2 = sessionHasNativeInstructions(jsonlPath);
+      setSharedSession({
+        ...sharedSession,
+        ...trailingAssistantOnly ? { cursor: priorMessages.length, cwd } : {},
+        lastSync: syncAudit("reuse", { priors: priorMessages.length, ...appendUpdate2 ? { appendDelivered: true } : {} }, customToolNameToSdk, systemPromptAppend)
+      });
+      debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${sharedSession.sessionId.slice(0, 8)}, cursor=${sharedSession.cursor}`);
+      debug(`syncResult: path=reuse sessionId=${sharedSession.sessionId} cursor=${sharedSession.cursor} account=${accountProfileId ?? "default"}`);
+      return { sessionId: sharedSession.sessionId, nativeInstructions: nativeInstructions2, ...appendUpdate2 ? { appendUpdate: appendUpdate2 } : {} };
+    }
+  }
+  if (priorMessages.length === 0) {
+    debug(`Case 1: clean start, ${messages.length} total messages, account=${accountProfileId ?? "default"}`);
+    debug(`syncResult: path=clean-start`);
+    pendingCleanStartAudit = syncAudit("clean", {}, customToolNameToSdk, systemPromptAppend);
+    return { sessionId: null, nativeInstructions: false, rendersSnapshot: true };
+  }
+  const rebuildReason = sharedSession?.needsRebuild ? sharedSession.rebuildReason ?? "marked" : !sharedSession ? "first" : !sameAccount ? "account-rotation" : "drift";
+  const replacedSessionId = sharedSession?.sessionId;
+  const previousSessionId = sameAccount ? sharedSession?.sessionId : void 0;
+  const previousCursor = sameAccount ? sharedSession?.cursor ?? 0 : 0;
+  const preserveId = previousSessionId !== void 0 && !sharedSession?.forceRotate;
+  const oldRecords = sharedSession ? readSessionRecords(getSessionPath(sharedSession.sessionId, normalizeProjectPath(sharedSession.cwd), sharedSession.claudeConfigDir)) : void 0;
+  const carriedPromptSnapshot = oldRecords ? lastPromptSnapshot(oldRecords) : void 0;
+  const aligned = oldRecords && oldRecords.length > 0 ? alignNativePrefix(oldRecords, priorMessages) : { recordCount: 0, messageCount: 0 };
+  const carriedRecords = aligned.messageCount > 0 ? oldRecords.slice(0, aligned.recordCount) : [];
+  if (preserveId) {
+    deleteSession(previousSessionId, cwd, claudeConfigDir);
+  }
+  let session = createSession({
+    projectPath: cwd,
+    claudeDir: claudeConfigDir,
+    ...preserveId ? { sessionId: previousSessionId } : {},
+    ...modelId ? { model: modelId } : {}
+  });
+  let coveredMessages = 0;
+  if (carriedRecords.length > 0) {
+    try {
+      if (!("_lastUuid" in session)) throw new Error("cc-session-io Session no longer exposes _lastUuid; cannot chain a converted tail after carried records");
+      for (const record2 of carriedRecords) session.dangerousAppendRecord(record2);
+      for (let i = carriedRecords.length - 1; i >= 0; i--) {
+        const record2 = carriedRecords[i];
+        if (record2.type === "user" || record2.type === "assistant" || record2.type === "attachment") {
+          session._lastUuid = record2.uuid ?? null;
+          break;
+        }
+      }
+      coveredMessages = aligned.messageCount;
+      debug(`Case 4: carried ${carriedRecords.length} native records covering ${coveredMessages}/${priorMessages.length} pi messages verbatim`);
+    } catch (error51) {
+      debug("Case 4: native prefix carry failed, converting the whole history:", error51);
+      coveredMessages = 0;
+      session = createSession({
+        projectPath: cwd,
+        claudeDir: claudeConfigDir,
+        sessionId: session.sessionId,
+        ...modelId ? { model: modelId } : {}
+      });
+    }
+  }
+  convertAndImportMessages(session, priorMessages.slice(coveredMessages), customToolNameToSdk, cwd);
+  session.save();
+  verifyWrittenSession2(session.jsonlPath, session.sessionId, session.records.length, cwd, claudeConfigDir);
+  if (coveredMessages > 0) {
+    const chainProblem = verifyRecordChain(session.jsonlPath);
+    if (chainProblem) {
+      debug(`Case 4: carried prefix failed chain verification (${chainProblem}); rewriting ${session.sessionId.slice(0, 8)} from pi history`);
+      diagDump("native_prefix_carry_rejected", { reason: chainProblem, carried: carriedRecords.length, covered: coveredMessages, sessionId: session.sessionId });
+      deleteSession(session.sessionId, cwd, claudeConfigDir);
+      session = createSession({ projectPath: cwd, claudeDir: claudeConfigDir, sessionId: session.sessionId, ...modelId ? { model: modelId } : {} });
+      convertAndImportMessages(session, priorMessages, customToolNameToSdk, cwd);
+      session.save();
+      verifyWrittenSession2(session.jsonlPath, session.sessionId, session.records.length, cwd, claudeConfigDir);
+      coveredMessages = 0;
+    }
+  }
+  const carriedIncludesSnapshot = coveredMessages > 0 && Boolean(lastPromptSnapshot(carriedRecords));
+  if (carriedPromptSnapshot && !carriedIncludesSnapshot) {
+    const carried = appendPromptSnapshotRecord(session.jsonlPath, session.sessionId, carriedPromptSnapshot);
+    debug(`Case 4: ${carried ? "carried" : "FAILED to carry"} the CLI prompt_snapshot record into rebuilt session ${session.sessionId.slice(0, 8)}`);
+  }
+  ensuredAppend.delete(session.jsonlPath);
+  appendDeliveries.delete(session.jsonlPath);
+  const nativeInstructions = coveredMessages > 0 && nativeInstructionFiles(carriedRecords).size > 0;
+  nativeInstructionsBySession.set(session.jsonlPath, nativeInstructions);
+  const carriedPrefix = coveredMessages > 0;
+  let appendUpdate;
+  if (carriedPrefix) {
+    appendUpdate = pendingAppendUpdate(session.jsonlPath, systemPromptAppend);
+  } else {
+    const update = carriedPromptSnapshot ? pendingAppendUpdate(session.jsonlPath, systemPromptAppend) : void 0;
+    if (update && update.mode === "diff" && systemPromptAppend && update.block.length <= systemPromptAppend.length * KEEP_SNAPSHOT_MAX_UPDATE_SHARE) {
+      appendUpdate = update;
+    } else {
+      appendDeliveries.delete(session.jsonlPath);
+      ensurePromptSnapshotAppend(session.jsonlPath, session.sessionId, systemPromptAppend);
+    }
+  }
+  setSharedSession({
+    sessionId: session.sessionId,
+    cursor: priorMessages.length,
+    cwd,
+    ...accountProfileId ? { accountProfileId } : {},
+    ...claudeConfigDir ? { claudeConfigDir } : {},
+    lastSync: syncAudit("rebuild", {
+      reason: rebuildReason,
+      priors: priorMessages.length,
+      missed: Math.max(0, priorMessages.length - previousCursor),
+      carried: coveredMessages > 0 ? carriedRecords.length : 0,
+      covered: coveredMessages,
+      rotated: !preserveId,
+      ...appendUpdate ? { appendDelivered: true } : {}
+    }, customToolNameToSdk, systemPromptAppend)
+  });
+  if (!replacedSessionId) {
+    debug(`Case 2: first turn with ${priorMessages.length} prior messages \u2192 session ${session.sessionId.slice(0, 8)}, ${session.messages.length} records`);
+  } else if (!sameAccount) {
+    debug(`Case 4 account-rotation: ${priorMessages.length} prior messages \u2192 new session ${session.sessionId.slice(0, 8)} for account ${accountProfileId ?? "default"} (replaced ${replacedSessionId.slice(0, 8)})`);
+  } else if (preserveId) {
+    const missedCount = priorMessages.length - previousCursor;
+    debug(`Case 4: ${missedCount} missed messages, ${priorMessages.length} total \u2192 rewrote session ${session.sessionId.slice(0, 8)} (same id), ${session.messages.length} records`);
+  } else {
+    debug(`Case 4 post-abort: ${priorMessages.length} total \u2192 new session ${session.sessionId.slice(0, 8)} (was ${previousSessionId.slice(0, 8)}, rotated to avoid race with orphan writer), ${session.messages.length} records`);
+  }
+  debugSessionPaths(`${session.sessionId.slice(0, 8)}`, cwd, session.jsonlPath, claudeConfigDir);
+  debug(`syncResult: path=rebuild sessionId=${session.sessionId} priors=${priorMessages.length} account=${accountProfileId ?? "default"} ${!replacedSessionId ? "first" : preserveId ? "preserved" : "rotated"} reason=${rebuildReason}`);
+  const rendersSnapshot = !carriedPromptSnapshot && !carriedIncludesSnapshot;
+  return { sessionId: session.sessionId, nativeInstructions, ...appendUpdate ? { appendUpdate } : {}, ...rendersSnapshot ? { rendersSnapshot } : {} };
+}
+
+// src/snapshot-reuse.ts
+var SNAPSHOT_REUSE_MAX_AGE_MS = 55 * 60 * 1e3;
+var SNAPSHOT_REUSE_MAX_UPDATE_SHARE = KEEP_SNAPSHOT_MAX_UPDATE_SHARE;
+var MAX_CANDIDATES = 24;
+var HEAD_BYTES = 4 * 1024 * 1024;
+var DEFERRED_PLACEHOLDER = "DeferredToolPlaceholder";
+var CONNECTOR_PREFIX = "mcp__claude_ai_";
+function readSiblingHead(jsonlPath, sessionId) {
+  const head = { sessionId };
+  let text;
+  let fd2;
+  try {
+    fd2 = openSync3(jsonlPath, "r");
+    const buffer = Buffer.alloc(HEAD_BYTES);
+    const read = readSync3(fd2, buffer, 0, HEAD_BYTES, 0);
+    text = buffer.subarray(0, read).toString("utf8");
+  } catch {
+    return head;
+  } finally {
+    if (fd2 !== void 0) try {
+      closeSync3(fd2);
+    } catch {
+    }
+  }
+  const lines = text.split("\n");
+  for (const line of lines) {
+    if (!line) continue;
+    const quick = line.slice(0, 200);
+    const isAttachment = quick.includes('"attachment"');
+    const isShape = quick.includes('"api-request-shape"');
+    if (!isAttachment && !isShape) continue;
+    let record2;
+    try {
+      record2 = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (record2?.type === "attachment") {
+      const attachment = record2.attachment;
+      if (attachment?.type === "model" && head.modelId === void 0 && typeof attachment.identity?.modelId === "string") head.modelId = attachment.identity.modelId;
+      if (attachment?.type === "prompt_snapshot" && head.append === void 0) head.append = recordedAppendBlock(attachment) ?? "";
+    } else if (record2?.type === "api-request-shape" && head.firstRequestAt === void 0) {
+      const at2 = Date.parse(record2.timestamp);
+      if (Number.isFinite(at2)) head.firstRequestAt = at2;
+      const tools = record2.shape?.tools;
+      if (Array.isArray(tools)) head.toolNames = tools.map((tool) => tool?.name).filter((name) => typeof name === "string");
+    }
+    if (head.modelId !== void 0 && head.append !== void 0 && head.firstRequestAt !== void 0) break;
+  }
+  return head;
+}
+function toolSetKey(names) {
+  return [...new Set(names)].filter((name) => name !== DEFERRED_PLACEHOLDER && !name.startsWith(CONNECTOR_PREFIX)).sort().join("\n");
+}
+function siblingRefusal(head, options) {
+  if (!head.append) return "no-snapshot";
+  if (head.firstRequestAt === void 0 || !head.toolNames) return "no-request";
+  if (options.now - head.firstRequestAt > options.maxAgeMs) return "too-old";
+  if (head.firstRequestAt > options.now) return "future";
+  if (head.modelId !== options.modelId) return "model";
+  if (toolSetKey(head.toolNames) !== options.toolKey) return "tools";
+  return void 0;
+}
+function findSnapshotReuse(options) {
+  const now = options.now ?? Date.now();
+  const maxAgeMs = options.maxAgeMs ?? SNAPSHOT_REUSE_MAX_AGE_MS;
+  const maxUpdateShare = options.maxUpdateShare ?? SNAPSHOT_REUSE_MAX_UPDATE_SHARE;
+  const excluded = new Set(options.excludeSessionIds ?? []);
+  let entries;
+  try {
+    entries = readdirSync3(options.projectDir).filter((name) => name.endsWith(".jsonl")).map((name) => {
+      const path = join8(options.projectDir, name);
+      try {
+        return { sessionId: name.slice(0, -".jsonl".length), path, mtimeMs: statSync6(path).mtimeMs };
+      } catch {
+        return void 0;
+      }
+    }).filter((entry) => entry !== void 0 && !excluded.has(entry.sessionId) && now - entry.mtimeMs <= maxAgeMs).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_CANDIDATES);
+  } catch {
+    return void 0;
+  }
+  const toolKey = toolSetKey(options.toolNames);
+  const eligible = [];
+  const refusals = [];
+  for (const entry of entries) {
+    const head = readSiblingHead(entry.path, entry.sessionId);
+    const refusal = siblingRefusal(head, { modelId: options.modelId, toolKey, now, maxAgeMs });
+    if (refusal) {
+      refusals.push(`${entry.sessionId.slice(0, 8)}:${refusal}`);
+      continue;
+    }
+    if (head.append === options.current) {
+      debug(`snapshot-reuse: sibling ${entry.sessionId.slice(0, 8)} recorded the current append; launching as is`);
+      return void 0;
+    }
+    eligible.push(head);
+  }
+  eligible.sort((a, b) => b.firstRequestAt - a.firstRequestAt);
+  for (const head of eligible) {
+    const { block, mode } = buildAppendUpdate(head.append, options.current);
+    if (mode !== "diff") {
+      refusals.push(`${head.sessionId.slice(0, 8)}:full-update`);
+      continue;
+    }
+    if (block.length > options.current.length * maxUpdateShare) {
+      refusals.push(`${head.sessionId.slice(0, 8)}:update-${block.length}`);
+      continue;
+    }
+    const version2 = /version="([0-9a-f]+)"/.exec(block)?.[1];
+    if (!version2) continue;
+    storeAppendVersion(options.current);
+    const ageMs = now - head.firstRequestAt;
+    debug(`snapshot-reuse: starting on sibling ${head.sessionId.slice(0, 8)}'s recorded append (${Math.round(ageMs / 1e3)}s old), delivering a ${block.length}-char update of ${options.current.length}`);
+    return { base: head.append, update: { block, mode, version: version2, jsonlPath: "" }, sourceSessionId: head.sessionId, ageMs };
+  }
+  if (refusals.length > 0) debug(`snapshot-reuse: no sibling prompt reused (${refusals.slice(0, 12).join(", ")})`);
+  return void 0;
+}
+function snapshotReuseEnabled(setting, env = process.env) {
+  const flag = env.CLAUDE_BRIDGE_SNAPSHOT_REUSE?.trim();
+  if (flag === "1") return true;
+  if (flag === "0") return false;
+  return setting !== false;
+}
+
 // src/prompt-context.ts
-import { existsSync as existsSync5, readFileSync as readFileSync5 } from "fs";
-import { dirname as dirname5, join as join6, resolve as resolve4 } from "path";
+import { existsSync as existsSync6, readFileSync as readFileSync8 } from "fs";
+import { dirname as dirname6, join as join9, resolve as resolve4 } from "path";
 function readTrimmed(path) {
   try {
-    if (!existsSync5(path)) return void 0;
-    const content = readFileSync5(path, "utf8").trim();
+    if (!existsSync6(path)) return void 0;
+    const content = readFileSync8(path, "utf8").trim();
     return content.length > 0 ? content : void 0;
   } catch {
     return void 0;
@@ -36060,9 +37803,9 @@ function readTrimmed(path) {
 function findProjectAppendSystem(startDir) {
   let current = resolve4(startDir);
   while (true) {
-    const candidate = join6(current, ".pi", "APPEND_SYSTEM.md");
-    if (existsSync5(candidate)) return candidate;
-    const parent = dirname5(current);
+    const candidate = join9(current, ".pi", "APPEND_SYSTEM.md");
+    if (existsSync6(candidate)) return candidate;
+    const parent = dirname6(current);
     if (parent === current) break;
     current = parent;
   }
@@ -36070,7 +37813,7 @@ function findProjectAppendSystem(startDir) {
 }
 function readAppendSystemPromptFiles(cwd) {
   const files = [
-    { label: "global APPEND_SYSTEM.md", path: join6(piUserDir(), "APPEND_SYSTEM.md") }
+    { label: "global APPEND_SYSTEM.md", path: join9(piUserDir(), "APPEND_SYSTEM.md") }
   ];
   const projectPath = isolatedFromEnv() ? void 0 : findProjectAppendSystem(cwd);
   if (projectPath) files.push({ label: "project .pi/APPEND_SYSTEM.md", path: projectPath });
@@ -36818,7 +38561,7 @@ __export(util_exports, {
   optionalKeys: () => optionalKeys,
   parsedType: () => parsedType,
   partial: () => partial,
-  pick: () => pick,
+  pick: () => pick2,
   prefixIssues: () => prefixIssues,
   primitiveTypes: () => primitiveTypes,
   promiseAllObject: () => promiseAllObject,
@@ -37154,7 +38897,7 @@ var BIGINT_FORMAT_RANGES = {
   int64: [/* @__PURE__ */ BigInt("-9223372036854775808"), /* @__PURE__ */ BigInt("9223372036854775807")],
   uint64: [/* @__PURE__ */ BigInt(0), /* @__PURE__ */ BigInt("18446744073709551615")]
 };
-function pick(schema, mask) {
+function pick2(schema, mask) {
   const currDef = schema._zod.def;
   const checks = currDef.checks;
   const hasChecks = checks && checks.length > 0;
@@ -50747,30 +52490,6 @@ async function resolveGetModels(root, loadCompat = () => dynamicImport("@earendi
   return compat.getModels;
 }
 
-// src/transcript-context.ts
-import * as piAi from "@earendil-works/pi-ai";
-function hasSystemMessage(messages) {
-  return messages.some((message) => message.role === "system");
-}
-function withoutSystemMessages(messages) {
-  return hasSystemMessage(messages) ? messages.filter((message) => message.role !== "system") : messages;
-}
-function toLegacyContext(context) {
-  const raw = context;
-  if (!hasSystemMessage(raw.messages)) return raw;
-  const replay = piAi;
-  if (typeof replay.getCurrentSystemPrompt !== "function" || typeof replay.getCurrentTools !== "function") {
-    throw new Error("pi-claude-bridge: the host sent system messages but its pi-ai has no transcript replay helpers");
-  }
-  const systemPrompt = replay.getCurrentSystemPrompt(raw.messages) || raw.systemPrompt;
-  const tools = replay.getCurrentTools(raw.messages);
-  return {
-    ...systemPrompt ? { systemPrompt } : {},
-    ...tools.length > 0 ? { tools } : raw.tools ? { tools: raw.tools } : {},
-    messages: withoutSystemMessages(raw.messages)
-  };
-}
-
 // src/one-shot-summary.ts
 import { calculateCost } from "@earendil-works/pi-ai";
 
@@ -51004,12 +52723,12 @@ function classifyClaudeFailure(value) {
 
 // src/claude-executable.ts
 import { spawn as spawnProcess } from "child_process";
-import { accessSync, constants as fsConstants, readFileSync as readFileSync6, realpathSync as realpathSync3, statSync as statSync3 } from "fs";
-import { delimiter, join as join7 } from "path";
+import { accessSync, constants as fsConstants, readFileSync as readFileSync9, realpathSync as realpathSync5, statSync as statSync7 } from "fs";
+import { delimiter, join as join10 } from "path";
 function executableFromPath(name) {
   const paths = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
   for (const dir of paths) {
-    const candidate = join7(dir, name);
+    const candidate = join10(dir, name);
     try {
       accessSync(candidate, fsConstants.X_OK);
       return candidate;
@@ -51077,7 +52796,7 @@ function classifyClaudeExecutableBytes(bytes) {
 function preflightClaudeExecutable(path, cwd) {
   let realCwd;
   try {
-    const cwdStat = statSync3(cwd);
+    const cwdStat = statSync7(cwd);
     if (!cwdStat.isDirectory()) {
       throw makeClaudePreflightError("Claude Code spawn cwd preflight failed: cwd is not a directory.", {
         code: "ENOTDIR",
@@ -51087,7 +52806,7 @@ function preflightClaudeExecutable(path, cwd) {
       });
     }
     accessSync(cwd, fsConstants.X_OK);
-    realCwd = realpathSync3(cwd);
+    realCwd = realpathSync5(cwd);
   } catch (err) {
     if (err.name === "ClaudeExecutablePreflightError") throw err;
     throw makeClaudePreflightError("Claude Code spawn cwd preflight failed: cwd is not reachable before spawning Claude Code.", {
@@ -51101,7 +52820,7 @@ function preflightClaudeExecutable(path, cwd) {
   }
   let realPath;
   try {
-    const stat = statSync3(path);
+    const stat = statSync7(path);
     if (!stat.isFile()) {
       throw makeClaudePreflightError("Claude Code executable preflight failed: resolved path is not a file.", {
         code: "EACCES",
@@ -51111,7 +52830,7 @@ function preflightClaudeExecutable(path, cwd) {
       });
     }
     accessSync(path, fsConstants.X_OK);
-    realPath = realpathSync3(path);
+    realPath = realpathSync5(path);
   } catch (err) {
     if (err.name === "ClaudeExecutablePreflightError") throw err;
     throw makeClaudePreflightError("Claude Code executable preflight failed: cannot access resolved executable before spawning Claude Code.", {
@@ -51125,7 +52844,7 @@ function preflightClaudeExecutable(path, cwd) {
   }
   let fileType;
   try {
-    fileType = classifyClaudeExecutableBytes(readFileSync6(realPath).subarray(0, 16));
+    fileType = classifyClaudeExecutableBytes(readFileSync9(realPath).subarray(0, 16));
   } catch (err) {
     throw makeClaudePreflightError("Claude Code executable preflight failed: cannot read executable header before spawning Claude Code.", {
       code: codeValue(err, "EACCES"),
@@ -51745,7 +53464,7 @@ var KeepWarmScheduler = class {
 
 // src/cached-summary.ts
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
-import { createHash } from "crypto";
+import { createHash as createHash3 } from "crypto";
 var CACHED_SUMMARY_MAX_IDLE_MS = 55 * 60 * 1e3;
 var SNIPPET_CHARS = 160;
 var pendingCompaction = null;
@@ -51761,7 +53480,7 @@ function takeCompactionNote(promptText) {
   return note;
 }
 function digest(text) {
-  return createHash("sha256").update(text).digest("hex");
+  return createHash3("sha256").update(text).digest("hex");
 }
 function conversationDigestOf(messages) {
   const api = piCodingAgent;
@@ -52021,22 +53740,22 @@ async function askResumed(question, history, signal, deps, substitute) {
 }
 
 // src/connector-cache.ts
-import { createHash as createHash2 } from "node:crypto";
-import { mkdirSync as mkdirSync3, readFileSync as readFileSync7, writeFileSync } from "node:fs";
-import { dirname as dirname6, join as join8 } from "node:path";
+import { createHash as createHash4 } from "node:crypto";
+import { mkdirSync as mkdirSync5, readFileSync as readFileSync10, writeFileSync as writeFileSync3 } from "node:fs";
+import { dirname as dirname7, join as join11 } from "node:path";
 var CACHE_VERSION = 1;
 var MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 function connectorCacheScopeKey(env = process.env) {
   return env.CLAUDE_CONFIG_DIR?.trim() || "<default>";
 }
 function connectorCachePath(scopeKey = connectorCacheScopeKey()) {
-  const digest2 = createHash2("sha256").update(scopeKey).digest("hex").slice(0, 16);
-  return join8(piUserDir(), "connector-cache", `${digest2}.json`);
+  const digest2 = createHash4("sha256").update(scopeKey).digest("hex").slice(0, 16);
+  return join11(piUserDir(), "connector-cache", `${digest2}.json`);
 }
 function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now()) {
   let raw;
   try {
-    raw = readFileSync7(connectorCachePath(scopeKey), "utf8");
+    raw = readFileSync10(connectorCachePath(scopeKey), "utf8");
   } catch {
     return void 0;
   }
@@ -52060,8 +53779,8 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
   if (!Array.isArray(connectors) || connectors.length === 0) return false;
   const path = connectorCachePath(scopeKey);
   try {
-    mkdirSync3(dirname6(path), { recursive: true, mode: 448 });
-    writeFileSync(
+    mkdirSync5(dirname7(path), { recursive: true, mode: 448 });
+    writeFileSync3(
       path,
       JSON.stringify({ version: CACHE_VERSION, scope: scopeKey, savedAt: now, connectors }),
       { mode: 384 }
@@ -52070,1564 +53789,6 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
   } catch {
     return false;
   }
-}
-
-// node_modules/cc-session-io/dist/chunk-7CZW35GM.js
-import { randomUUID } from "crypto";
-import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync2, appendFileSync as appendFileSync3, existsSync as existsSync6, rmSync as rmSync2 } from "fs";
-import { dirname as dirname7 } from "path";
-import { readFileSync as readFileSync8 } from "fs";
-import { realpathSync as realpathSync4 } from "fs";
-import { homedir as homedir3 } from "os";
-import { join as join9 } from "path";
-function parseJsonl(content) {
-  return content.split("\n").filter((line) => line.trim()).map(parseRecord);
-}
-function parseJsonlFile(path) {
-  return parseJsonl(readFileSync8(path, "utf-8"));
-}
-function parseRecord(line) {
-  const raw = JSON.parse(line);
-  if (raw.type === "user") return raw;
-  if (raw.type === "assistant") return raw;
-  return raw;
-}
-function serializeRecord(record2) {
-  return JSON.stringify(record2);
-}
-var MAX_SANITIZED_LENGTH = 200;
-function getClaudeDir(claudeDir) {
-  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join9(homedir3(), ".claude");
-}
-function normalizeProjectPath(projectPath) {
-  try {
-    return realpathSync4(projectPath).normalize("NFC");
-  } catch {
-    return projectPath.normalize("NFC");
-  }
-}
-function projectPathToHash(projectPath) {
-  const sanitized = projectPath.replace(/[^a-zA-Z0-9]/g, "-");
-  if (sanitized.length <= MAX_SANITIZED_LENGTH) return sanitized;
-  let h = 0;
-  for (let i = 0; i < projectPath.length; i++)
-    h = (h << 5) - h + projectPath.charCodeAt(i) | 0;
-  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${Math.abs(h).toString(36)}`;
-}
-function getProjectDir(projectPath, claudeDir) {
-  return join9(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
-}
-function getSessionPath(sessionId, projectPath, claudeDir) {
-  return join9(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
-}
-function repairToolPairing(messages) {
-  return repairWithOrigin(messages).messages;
-}
-function repairWithOrigin(messages) {
-  const result = [];
-  const origin = [];
-  let pending = null;
-  const synthetic = (id) => ({
-    type: "tool_result",
-    tool_use_id: id,
-    content: "[no tool result recorded]",
-    is_error: true
-  });
-  const flushPending = () => {
-    if (pending && pending.size > 0) {
-      result.push({ role: "user", content: [...pending].map(synthetic) });
-      origin.push(null);
-    }
-    pending = null;
-  };
-  for (const [index, msg] of messages.entries()) {
-    if (msg.role === "assistant") {
-      flushPending();
-      const ids = /* @__PURE__ */ new Set();
-      if (Array.isArray(msg.content)) {
-        for (const b of msg.content) {
-          if (b.type === "tool_use" && typeof b.id === "string") ids.add(b.id);
-        }
-      }
-      result.push(msg);
-      origin.push(index);
-      pending = ids.size > 0 ? ids : null;
-      continue;
-    }
-    const blocks = Array.isArray(msg.content) ? msg.content : null;
-    const hasToolResults = blocks?.some((b) => b.type === "tool_result") ?? false;
-    if (!pending && !hasToolResults) {
-      result.push(msg);
-      origin.push(index);
-      continue;
-    }
-    const input = blocks ?? (typeof msg.content === "string" && msg.content ? [{ type: "text", text: msg.content }] : []);
-    const provided = /* @__PURE__ */ new Set();
-    const kept = input.filter((b) => {
-      if (b.type !== "tool_result") return true;
-      if (pending?.has(b.tool_use_id)) {
-        provided.add(b.tool_use_id);
-        return true;
-      }
-      return false;
-    });
-    if (pending) {
-      const missing = [...pending].filter((id) => !provided.has(id)).map(synthetic);
-      kept.unshift(...missing);
-      pending = null;
-    }
-    if (kept.length === 0) {
-      if (result.length === 0) {
-        result.push({ role: "user", content: [{ type: "text", text: "[orphaned tool result removed]" }] });
-        origin.push(null);
-      }
-      continue;
-    }
-    result.push({ ...msg, content: kept });
-    origin.push(index);
-  }
-  flushPending();
-  return { messages: result, origin };
-}
-var ADJECTIVES = [
-  "ancient",
-  "bold",
-  "bright",
-  "calm",
-  "clever",
-  "cool",
-  "crimson",
-  "daring",
-  "eager",
-  "fast",
-  "fierce",
-  "gentle",
-  "golden",
-  "happy",
-  "hidden",
-  "iron",
-  "keen",
-  "lively",
-  "mighty",
-  "nimble",
-  "pale",
-  "proud",
-  "quick",
-  "rapid",
-  "sharp",
-  "silent",
-  "smooth",
-  "steady",
-  "swift",
-  "vivid",
-  "warm",
-  "wild"
-];
-var NOUNS = [
-  "arrow",
-  "badge",
-  "beacon",
-  "blade",
-  "brook",
-  "castle",
-  "cedar",
-  "cloud",
-  "comet",
-  "crest",
-  "dawn",
-  "drift",
-  "eagle",
-  "ember",
-  "falcon",
-  "flame",
-  "forge",
-  "gale",
-  "grove",
-  "harbor",
-  "hawk",
-  "jade",
-  "kettle",
-  "lance",
-  "maple",
-  "marsh",
-  "needle",
-  "oak",
-  "pearl",
-  "pine",
-  "ridge",
-  "river",
-  "rune",
-  "sage",
-  "shade",
-  "spark",
-  "stone",
-  "thorn",
-  "tower",
-  "wave"
-];
-function pick2(arr) {
-  return arr[Math.floor(Math.random() * arr.length)];
-}
-function generateSlug() {
-  return `${pick2(ADJECTIVES)}-${pick2(ADJECTIVES)}-${pick2(NOUNS)}`;
-}
-function syntheticMessageId() {
-  return `msg_syn_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-}
-function syntheticRequestId() {
-  return `req_syn_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-}
-var Session = class {
-  sessionId;
-  projectPath;
-  jsonlPath;
-  _records = [];
-  _pendingRecords = [];
-  _lastUuid = null;
-  _slug;
-  _cwd;
-  _version;
-  _gitBranch;
-  _model;
-  _fileExists;
-  /** Epoch ms of the latest record Claude Code could resume from. It resumes
-   *  from the one stamped latest, so every new record must come after it. */
-  _latestTimestamp;
-  constructor(opts) {
-    this.sessionId = opts.sessionId;
-    this.projectPath = opts.projectPath;
-    this.jsonlPath = opts.jsonlPath;
-    this._slug = opts.slug ?? generateSlug();
-    this._cwd = opts.cwd ?? opts.projectPath;
-    this._version = opts.version ?? "2.1.83";
-    this._gitBranch = opts.gitBranch ?? "HEAD";
-    this._model = opts.model ?? "claude-sonnet-4-6";
-    this._records = opts.records ?? [];
-    this._fileExists = opts.fileExists ?? false;
-    this._latestTimestamp = this._records.reduce((t, r) => Math.max(t, resumeTimestamp(r)), -Infinity);
-    for (let i = this._records.length - 1; i >= 0; i--) {
-      const r = this._records[i];
-      if (r.type === "user" || r.type === "assistant" || r.type === "attachment") {
-        this._lastUuid = r.uuid;
-        break;
-      }
-    }
-  }
-  /** All records (existing + pending). */
-  get records() {
-    return [...this._records, ...this._pendingRecords];
-  }
-  /** Only user and assistant message records. */
-  get messages() {
-    return this.records.filter(
-      (r) => r.type === "user" || r.type === "assistant"
-    );
-  }
-  /** Only attachment records — Claude Code's injected context (`@file`
-   *  expansions, skill listings, task reminders). */
-  get attachments() {
-    return this.records.filter((r) => r.type === "attachment");
-  }
-  /** Now, or just after the latest record if that is later. Ties count as
-   *  earlier: Claude Code resumes from the first of two equal timestamps. */
-  stamp() {
-    this._latestTimestamp = Math.max(Date.now(), this._latestTimestamp + 1);
-    return new Date(this._latestTimestamp).toISOString();
-  }
-  baseFields() {
-    const uuid3 = randomUUID();
-    const record2 = {
-      uuid: uuid3,
-      parentUuid: this._lastUuid,
-      sessionId: this.sessionId,
-      timestamp: this.stamp(),
-      isSidechain: false,
-      cwd: this._cwd,
-      userType: "external",
-      version: this._version,
-      gitBranch: this._gitBranch,
-      slug: this._slug,
-      entrypoint: "cli"
-    };
-    this._lastUuid = uuid3;
-    return record2;
-  }
-  /** Add a user message, as plain text or content blocks. Returns its uuid. */
-  addUserMessage(content) {
-    if (Array.isArray(content) && content.length === 0) {
-      throw new Error("addUserMessage: content array is empty; Anthropic rejects empty message content");
-    }
-    const base = this.baseFields();
-    const record2 = {
-      type: "user",
-      ...base,
-      message: { role: "user", content }
-    };
-    this._pendingRecords.push(record2);
-    return base.uuid;
-  }
-  /**
-   * Append a record verbatim. The escape hatch for record types this library
-   * does not model — `queue-operation`, `last-prompt`, anything a future Claude
-   * Code release adds — and for carrying records from one session into another.
-   *
-   * Dangerous because nothing is synthesized or checked beyond `sessionId` and
-   * the parent link: the shape is whatever you pass, and Claude Code will read
-   * it back. `sessionId` is overwritten with this session's, since a record
-   * claiming another session is never what a caller wants. The record does not
-   * join the uuid chain, so a following message still parents to the last real
-   * message.
-   *
-   * The one guard is on `parentUuid`, because that is the failure that does not
-   * announce itself: a dangling parent makes Claude Code resume with empty
-   * context and answer confidently from nothing.
-   *
-   * The record's own `timestamp` is kept. If Claude Code could resume from it
-   * (a user, assistant, attachment, or system record), records added after it
-   * are stamped later still, even if that puts them in the future.
-   *
-   * Carrying an *attachment* into another session should use `addAttachment`
-   * instead: this method does not advance the chain, so an attachment appended
-   * through it becomes a leaf the next message skips over.
-   */
-  dangerousAppendRecord(record2, opts) {
-    const parentUuid = opts?.parentUuid !== void 0 ? opts.parentUuid : record2.parentUuid;
-    if (parentUuid != null) {
-      const known = this.records.some((r) => r.uuid === parentUuid);
-      if (!known) {
-        throw new Error(
-          `dangerousAppendRecord: parentUuid ${parentUuid} is not a record in this session; a dangling parent makes Claude Code resume with empty context`
-        );
-      }
-    }
-    this._pendingRecords.push({
-      ...record2,
-      ...parentUuid !== void 0 ? { parentUuid } : {},
-      sessionId: this.sessionId
-    });
-    this._latestTimestamp = Math.max(this._latestTimestamp, resumeTimestamp(record2));
-  }
-  /**
-   * Add an attachment record. `parentUuid` defaults to the record this session
-   * would currently chain from; pass it explicitly when re-attaching a record
-   * carried over from another session, where the message it belongs to has been
-   * given a new uuid. Returns the new record's uuid.
-   *
-   * Attachments are links in the uuid chain, not leaves hanging off it: the
-   * record that follows one parents to the attachment, so this advances the
-   * chain exactly as the message methods do. Measured across 605 real sessions —
-   * 3,526 records chain through an attachment, none skip it.
-   */
-  addAttachment(attachment, opts) {
-    const uuid3 = randomUUID();
-    const record2 = {
-      type: "attachment",
-      attachment,
-      uuid: uuid3,
-      parentUuid: opts?.parentUuid !== void 0 ? opts.parentUuid : this._lastUuid,
-      sessionId: this.sessionId,
-      timestamp: this.stamp(),
-      isSidechain: false,
-      cwd: this._cwd,
-      userType: "external",
-      version: this._version,
-      gitBranch: this._gitBranch,
-      slug: this._slug,
-      entrypoint: "cli"
-    };
-    this.dangerousAppendRecord(record2);
-    this._lastUuid = uuid3;
-    return uuid3;
-  }
-  /** Add an assistant message with the given content blocks. Returns its uuid. */
-  addAssistantMessage(content, opts) {
-    const base = this.baseFields();
-    const hasToolUse2 = content.some((b) => b.type === "tool_use");
-    const payload = {
-      id: syntheticMessageId(),
-      type: "message",
-      role: "assistant",
-      model: opts?.model ?? this._model,
-      content,
-      stop_reason: opts?.stopReason ?? (hasToolUse2 ? "tool_use" : "end_turn"),
-      stop_sequence: null,
-      usage: { input_tokens: 0, output_tokens: 0 }
-    };
-    const record2 = {
-      type: "assistant",
-      ...base,
-      requestId: syntheticRequestId(),
-      message: payload
-    };
-    this._pendingRecords.push(record2);
-    return base.uuid;
-  }
-  /** Add a user message containing tool results. Returns its uuid. */
-  addToolResults(results) {
-    const base = this.baseFields();
-    const record2 = {
-      type: "user",
-      ...base,
-      message: {
-        role: "user",
-        content: results.map((r) => ({
-          type: "tool_result",
-          tool_use_id: r.toolUseId,
-          content: r.content,
-          ...r.isError ? { is_error: true } : {}
-        }))
-      }
-    };
-    this._pendingRecords.push(record2);
-    return base.uuid;
-  }
-  /** Add a user message of tool_result blocks, written exactly as given — key
-   *  order included, which a prompt-cache match depends on. Returns its uuid. */
-  addToolResultBlocks(blocks) {
-    const base = this.baseFields();
-    const record2 = {
-      type: "user",
-      ...base,
-      message: { role: "user", content: blocks }
-    };
-    this._pendingRecords.push(record2);
-    return base.uuid;
-  }
-  /**
-   * Convenience: add a complete tool call round-trip.
-   * Creates assistant tool_use message, user tool_result message,
-   * and optionally a final assistant text response.
-   */
-  addToolCalls(calls, opts) {
-    const toolUseBlocks = calls.map((c2) => ({
-      type: "tool_use",
-      id: `toolu_syn_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
-      name: c2.name,
-      input: c2.input
-    }));
-    this.addAssistantMessage(toolUseBlocks, { model: opts?.model, stopReason: "tool_use" });
-    this.addToolResults(
-      calls.map((c2, i) => ({
-        toolUseId: toolUseBlocks[i].id,
-        content: c2.result,
-        isError: c2.isError
-      }))
-    );
-    if (opts?.response) {
-      this.addAssistantMessage(opts.response, { model: opts?.model });
-    }
-  }
-  /**
-   * Import an array of Anthropic API-shaped messages, dispatching each to the
-   * appropriate internal method based on role and content type.
-   */
-  importMessages(messages, opts) {
-    const { messages: repaired, origin } = repairWithOrigin(messages);
-    const following = /* @__PURE__ */ new Map();
-    for (const a of opts?.attachments ?? []) {
-      if (a.afterIndex < 0 || a.afterIndex >= messages.length) {
-        console.warn(
-          `importMessages: attachment afterIndex ${a.afterIndex} is out of range (${messages.length} messages); not emitted`
-        );
-        continue;
-      }
-      const list = following.get(a.afterIndex);
-      if (list) list.push(a);
-      else following.set(a.afterIndex, [a]);
-    }
-    const floor = this._latestTimestamp;
-    const first = this._pendingRecords.length;
-    for (const [i, msg] of repaired.entries()) {
-      if (msg.role === "assistant") {
-        const content = typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : msg.content;
-        this.addAssistantMessage(content);
-      } else {
-        if (typeof msg.content === "string") {
-          this.addUserMessage(msg.content);
-        } else {
-          const toolResults = msg.content.filter(
-            (b) => b.type === "tool_result"
-          );
-          const rest = msg.content.filter(
-            (b) => b.type !== "tool_result"
-          );
-          if (toolResults.length > 0) {
-            this.addToolResults(toolResults.map((r) => ({
-              toolUseId: r.tool_use_id,
-              content: r.content,
-              isError: r.is_error
-            })));
-          }
-          if (rest.length > 0) this.addUserMessage(rest);
-        }
-      }
-      const src = origin[i];
-      if (src !== null) {
-        for (const a of following.get(src) ?? []) this.addAttachment(a.attachment);
-      }
-    }
-    const added = this._pendingRecords.slice(first);
-    if (added.length === 0) return;
-    let t = Math.max(floor + 1, Date.now() - added.length + 1);
-    for (const r of added) r.timestamp = new Date(t++).toISOString();
-    this._latestTimestamp = t - 1;
-  }
-  /**
-   * Reset this session to empty state and delete any on-disk artifacts.
-   * The sessionId and jsonlPath are preserved so subsequent writes reuse them.
-   */
-  clear() {
-    this._records = [];
-    this._pendingRecords = [];
-    this._lastUuid = null;
-    this._latestTimestamp = -Infinity;
-    this._fileExists = false;
-    removeSessionFiles(this.jsonlPath);
-  }
-  /** Write pending records to disk. Creates the file/directory if needed. */
-  save() {
-    if (this._pendingRecords.length === 0) return;
-    const dir = dirname7(this.jsonlPath);
-    if (!existsSync6(dir)) {
-      mkdirSync4(dir, { recursive: true });
-    }
-    const data = this._pendingRecords.map((r) => serializeRecord(r) + "\n").join("");
-    if (this._fileExists) {
-      appendFileSync3(this.jsonlPath, data, "utf-8");
-    } else {
-      writeFileSync2(this.jsonlPath, data, "utf-8");
-      this._fileExists = true;
-    }
-    this._records.push(...this._pendingRecords);
-    this._pendingRecords = [];
-  }
-};
-var TRANSCRIPT_TYPES = /* @__PURE__ */ new Set(["user", "assistant", "attachment", "system"]);
-function resumeTimestamp(record2) {
-  if (!TRANSCRIPT_TYPES.has(record2.type)) return -Infinity;
-  const t = Date.parse(record2.timestamp);
-  return Number.isNaN(t) ? -Infinity : t;
-}
-function removeSessionFiles(jsonlPath) {
-  rmSync2(jsonlPath, { force: true });
-  const companionDir = jsonlPath.endsWith(".jsonl") ? jsonlPath.slice(0, -".jsonl".length) : jsonlPath;
-  rmSync2(companionDir, { recursive: true, force: true });
-}
-function deleteSession(sessionId, projectPath, claudeDir) {
-  const normalized = normalizeProjectPath(projectPath);
-  const jsonlPath = getSessionPath(sessionId, normalized, claudeDir);
-  removeSessionFiles(jsonlPath);
-}
-function createSession(opts) {
-  const sessionId = opts.sessionId ?? randomUUID();
-  const projectPath = normalizeProjectPath(opts.projectPath);
-  const jsonlPath = getSessionPath(sessionId, projectPath, opts.claudeDir);
-  return new Session({
-    sessionId,
-    projectPath,
-    jsonlPath,
-    cwd: opts.cwd ? normalizeProjectPath(opts.cwd) : projectPath,
-    version: opts.version,
-    gitBranch: opts.gitBranch,
-    model: opts.model
-  });
-}
-function openSession(opts) {
-  const projectPath = normalizeProjectPath(opts.projectPath);
-  const jsonlPath = getSessionPath(opts.sessionId, projectPath, opts.claudeDir);
-  return readSession(jsonlPath, projectPath);
-}
-function readSession(jsonlPath, projectPath) {
-  const records = parseJsonlFile(jsonlPath);
-  const firstMsg = records.find((r) => r.type === "user" || r.type === "assistant");
-  const sessionId = firstMsg?.sessionId ?? "";
-  const resolvedProjectPath = projectPath ?? firstMsg?.cwd ?? "";
-  return new Session({
-    sessionId,
-    projectPath: resolvedProjectPath,
-    jsonlPath,
-    slug: firstMsg?.slug,
-    cwd: firstMsg?.cwd,
-    version: firstMsg?.version,
-    gitBranch: firstMsg?.gitBranch,
-    records,
-    fileExists: true
-  });
-}
-
-// src/session-persistence.ts
-import { createHash as createHash4, randomUUID as randomUUID3 } from "crypto";
-import { appendFileSync as appendFileSync4, readFileSync as readFileSync10, realpathSync as realpathSync5, statSync as statSync6 } from "fs";
-import { resolve as pathResolve } from "path";
-
-// src/append-update.ts
-import { createHash as createHash3, randomUUID as randomUUID2 } from "crypto";
-import { mkdirSync as mkdirSync5, readdirSync as readdirSync2, readFileSync as readFileSync9, renameSync as renameSync2, statSync as statSync4, unlinkSync as unlinkSync2, utimesSync, writeFileSync as writeFileSync3 } from "fs";
-import { join as join10 } from "path";
-var APPEND_UPDATE_TAG = "system_prompt_update";
-var VERSION_HEX = 16;
-var SECTION_DIFF_LIMIT = 0.4;
-var UPDATE_DIFF_LIMIT = 0.5;
-var MAX_DIFF_CELLS = 4e6;
-var STORE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1e3;
-function appendVersion(text) {
-  return createHash3("sha256").update(text).digest("hex").slice(0, VERSION_HEX);
-}
-var FULL_HEADER = "The project instructions, project memory index, and skills appended to the system prompt have changed on disk. The current full text follows. It replaces the copy in the system prompt and every earlier system_prompt_update.";
-var DIFF_HEADER = "Parts of the project instructions, project memory index, or skills appended to the system prompt have changed on disk. Below are only the changes, relative to the text as you last received it: the system prompt with every earlier system_prompt_update applied. Apply them to that text. Every part not listed below is unchanged. A `modified` part is a unified diff whose line numbers count from the first line of that part; `replaced` and `added` parts give the part's full new text, and an `added` part follows every other part; a `removed` part no longer exists.";
-function formatFullAppendUpdate(text) {
-  return [`<${APPEND_UPDATE_TAG} version="${appendVersion(text)}">`, FULL_HEADER, "", text, `</${APPEND_UPDATE_TAG}>`].join("\n");
-}
-var PROJECT_INSTRUCTIONS_OPEN = /^<project_instructions path="([^"]*)">$/;
-var SKILLS_START = "The following skills provide specialized instructions";
-var TOOL_GUIDANCE_OPEN = "<pi_tool_guidance>";
-function splitAppendSections(text) {
-  const lines = text.split("\n");
-  const sections = [];
-  const startsSection = (line) => PROJECT_INSTRUCTIONS_OPEN.test(line) || line === "# Project memory" || line.startsWith(SKILLS_START) || line === TOOL_GUIDANCE_OPEN || line.startsWith("<forwarded_pi_context");
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    let key;
-    let end = -1;
-    const open = PROJECT_INSTRUCTIONS_OPEN.exec(line);
-    if (open) {
-      key = `project_instructions path="${open[1]}"`;
-      end = lines.indexOf("</project_instructions>", i + 1);
-    } else if (line === "# Project memory") {
-      key = "project_memory";
-      end = i;
-      while (end + 1 < lines.length && !startsSection(lines[end + 1])) end++;
-    } else if (line.startsWith(SKILLS_START)) {
-      key = "skills";
-      end = lines.findIndex((candidate, index) => index > i && candidate.trimEnd().endsWith("</available_skills>"));
-    } else if (line === TOOL_GUIDANCE_OPEN) {
-      key = "pi_tool_guidance";
-      end = lines.indexOf("</pi_tool_guidance>", i + 1);
-    } else if (line.startsWith("<forwarded_pi_context")) {
-      key = "forwarded_pi_context";
-      end = lines.indexOf("</forwarded_pi_context>", i + 1);
-    }
-    if (key === void 0) {
-      if (sections.length === 0) sections.push({ key: "preamble", lines: [] });
-      sections[sections.length - 1].lines.push(line);
-      i++;
-      continue;
-    }
-    if (end < 0) return void 0;
-    if (sections.some((section) => section.key === key)) return void 0;
-    sections.push({ key, lines: lines.slice(i, end + 1) });
-    i = end + 1;
-  }
-  if (sections.map((section) => section.lines.join("\n")).join("\n") !== text) return void 0;
-  return sections;
-}
-function diffLines(oldLines, newLines) {
-  let prefix = 0;
-  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) suffix++;
-  const a = oldLines.slice(prefix, oldLines.length - suffix);
-  const b = newLines.slice(prefix, newLines.length - suffix);
-  if ((a.length + 1) * (b.length + 1) > MAX_DIFF_CELLS) return void 0;
-  const width = b.length + 1;
-  const table = new Uint32Array((a.length + 1) * width);
-  for (let x4 = a.length - 1; x4 >= 0; x4--) {
-    for (let y3 = b.length - 1; y3 >= 0; y3--) {
-      table[x4 * width + y3] = a[x4] === b[y3] ? table[(x4 + 1) * width + y3 + 1] + 1 : Math.max(table[(x4 + 1) * width + y3], table[x4 * width + y3 + 1]);
-    }
-  }
-  const ops = [];
-  for (let k = 0; k < prefix; k++) ops.push({ kind: " ", line: oldLines[k], oldIndex: k, newIndex: k });
-  let x2 = 0;
-  let y2 = 0;
-  while (x2 < a.length || y2 < b.length) {
-    if (x2 < a.length && y2 < b.length && a[x2] === b[y2]) {
-      ops.push({ kind: " ", line: a[x2], oldIndex: prefix + x2, newIndex: prefix + y2 });
-      x2++;
-      y2++;
-    } else if (x2 < a.length && (y2 === b.length || table[(x2 + 1) * width + y2] >= table[x2 * width + y2 + 1])) {
-      ops.push({ kind: "-", line: a[x2], oldIndex: prefix + x2, newIndex: prefix + y2 });
-      x2++;
-    } else {
-      ops.push({ kind: "+", line: b[y2], oldIndex: prefix + x2, newIndex: prefix + y2 });
-      y2++;
-    }
-  }
-  for (let k = 0; k < suffix; k++) {
-    ops.push({ kind: " ", line: oldLines[oldLines.length - suffix + k], oldIndex: oldLines.length - suffix + k, newIndex: newLines.length - suffix + k });
-  }
-  return ops;
-}
-var HEADING = /^#{1,6} \S/;
-function unifiedHunks(oldLines, newLines, context = 1) {
-  const ops = diffLines(oldLines, newLines);
-  if (!ops) return void 0;
-  const changed = ops.map((op, index) => op.kind === " " ? -1 : index).filter((index) => index >= 0);
-  if (changed.length === 0) return "";
-  const hunks = [];
-  for (const index of changed) {
-    const start = Math.max(0, index - context);
-    const end = Math.min(ops.length - 1, index + context);
-    const last = hunks[hunks.length - 1];
-    if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
-    else hunks.push([start, end]);
-  }
-  const out = [];
-  for (const [start, end] of hunks) {
-    const slice = ops.slice(start, end + 1);
-    const oldCount = slice.filter((op) => op.kind !== "+").length;
-    const newCount = slice.filter((op) => op.kind !== "-").length;
-    const oldStart = slice[0].oldIndex + (oldCount > 0 ? 1 : 0);
-    const newStart = slice[0].newIndex + (newCount > 0 ? 1 : 0);
-    let heading = "";
-    for (let k = slice[0].oldIndex - 1; k >= 0; k--) {
-      if (HEADING.test(oldLines[k])) {
-        heading = ` ${oldLines[k]}`;
-        break;
-      }
-    }
-    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${heading}`);
-    for (const op of slice) out.push(`${op.kind}${op.line}`);
-  }
-  return out.join("\n");
-}
-function withoutTrailingBlankLines(lines) {
-  let end = lines.length;
-  while (end > 0 && lines[end - 1] === "") end--;
-  return lines.slice(0, end).join("\n");
-}
-function buildAppendUpdate(baseline, current) {
-  const full = () => ({ block: formatFullAppendUpdate(current), mode: "full" });
-  if (baseline === void 0) return full();
-  const before = splitAppendSections(baseline);
-  const after = splitAppendSections(current);
-  if (!before || !after) return full();
-  const beforeKeys = before.map((section) => section.key);
-  const afterKeys = after.map((section) => section.key);
-  if (beforeKeys.length > afterKeys.length || beforeKeys.some((key, index) => key !== afterKeys[index])) return full();
-  if (afterKeys.some((key) => key.includes("'"))) return full();
-  const previous = new Map(before.map((section) => [section.key, section]));
-  const parts = [];
-  for (const section of after) {
-    const old = previous.get(section.key);
-    previous.delete(section.key);
-    const text = section.lines.join("\n");
-    if (!old) {
-      parts.push(`<part name='${section.key}' change="added">
-${text}
-</part>`);
-      continue;
-    }
-    if (old.lines.join("\n") === text) continue;
-    if (afterKeys.length > beforeKeys.length && section.key === beforeKeys[beforeKeys.length - 1] && withoutTrailingBlankLines(old.lines) === withoutTrailingBlankLines(section.lines)) continue;
-    const hunks = unifiedHunks(old.lines, section.lines);
-    if (text.includes("</part>") || hunks !== void 0 && hunks.includes("</part>")) return full();
-    if (hunks === void 0 || hunks.length > text.length * SECTION_DIFF_LIMIT) {
-      parts.push(`<part name='${section.key}' change="replaced">
-${text}
-</part>`);
-    } else {
-      parts.push(`<part name='${section.key}' change="modified">
-${hunks}
-</part>`);
-    }
-  }
-  for (const key of previous.keys()) parts.push(`<part name='${key}' change="removed"></part>`);
-  if (parts.length === 0) return full();
-  const body = parts.join("\n\n");
-  if (body.length > current.length * UPDATE_DIFF_LIMIT) return full();
-  return {
-    block: [`<${APPEND_UPDATE_TAG} version="${appendVersion(current)}">`, DIFF_HEADER, "", body, `</${APPEND_UPDATE_TAG}>`].join("\n"),
-    mode: "diff"
-  };
-}
-function parseAppendUpdateBlock(text) {
-  const open = text.lastIndexOf(`<${APPEND_UPDATE_TAG}`);
-  if (open < 0) return void 0;
-  const headerEnd = text.indexOf(">", open);
-  const close = text.indexOf(`
-</${APPEND_UPDATE_TAG}>`, headerEnd);
-  if (headerEnd < 0 || close < 0) return void 0;
-  const version2 = /version="([0-9a-f]+)"/.exec(text.slice(open, headerEnd))?.[1];
-  const body = text.slice(headerEnd + 2, close);
-  const split2 = body.indexOf("\n\n");
-  if (split2 < 0) return { ...version2 ? { version: version2 } : {} };
-  const header = body.slice(0, split2);
-  if (header === FULL_HEADER || !version2 && /current full text follows/.test(header)) {
-    const fullText = body.slice(split2 + 2);
-    if (version2 && appendVersion(fullText) !== version2) return { version: version2 };
-    return { ...version2 ? { version: version2 } : {}, fullText };
-  }
-  return { ...version2 ? { version: version2 } : {} };
-}
-function appendBaselineDir() {
-  return join10(piUserDir(), "claude-bridge-append-versions");
-}
-function storeAppendVersion(text, dir = appendBaselineDir()) {
-  const version2 = appendVersion(text);
-  const path = join10(dir, `${version2}.txt`);
-  try {
-    mkdirSync5(dir, { recursive: true });
-    try {
-      statSync4(path);
-      const now = /* @__PURE__ */ new Date();
-      utimesSync(path, now, now);
-      return;
-    } catch {
-    }
-    const temporary = `${path}.${process.pid}.${randomUUID2()}.tmp`;
-    writeFileSync3(temporary, text, "utf8");
-    renameSync2(temporary, path);
-    const cutoff = Date.now() - STORE_MAX_AGE_MS;
-    for (const name of readdirSync2(dir)) {
-      const entry = join10(dir, name);
-      try {
-        if (statSync4(entry).mtimeMs < cutoff) unlinkSync2(entry);
-      } catch {
-      }
-    }
-  } catch (error51) {
-    debug("storeAppendVersion failed:", error51);
-  }
-}
-function loadAppendVersion(version2, dir = appendBaselineDir()) {
-  const path = join10(dir, `${version2}.txt`);
-  try {
-    const text = readFileSync9(path, "utf8");
-    if (appendVersion(text) !== version2) return void 0;
-    const now = /* @__PURE__ */ new Date();
-    try {
-      utimesSync(path, now, now);
-    } catch {
-    }
-    return text;
-  } catch {
-    return void 0;
-  }
-}
-
-// src/session-verify.ts
-import { closeSync as closeSync2, openSync as openSync2, readSync as readSync2, statSync as statSync5 } from "fs";
-import { StringDecoder } from "node:string_decoder";
-function forEachJsonlLine(path, onLine) {
-  const fd2 = openSync2(path, "r");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
-  try {
-    for (; ; ) {
-      const bytesRead = readSync2(fd2, buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      pending += decoder.write(buffer.subarray(0, bytesRead));
-      let start = 0;
-      for (; ; ) {
-        const newline = pending.indexOf("\n", start);
-        if (newline < 0) {
-          pending = pending.slice(start);
-          break;
-        }
-        const line = pending.slice(start, newline);
-        onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-        start = newline + 1;
-      }
-    }
-    pending += decoder.end();
-    if (pending.length > 0) onLine(pending.endsWith("\r") ? pending.slice(0, -1) : pending);
-  } finally {
-    closeSync2(fd2);
-  }
-}
-function summarizeJsonl(path) {
-  const summary = { count: 0 };
-  forEachJsonlLine(path, (line) => {
-    if (!line.trim()) return;
-    summary.count += 1;
-    if (summary.firstLine === void 0) summary.firstLine = line;
-    summary.lastLine = line;
-  });
-  return summary;
-}
-function verifyWrittenSession(jsonlPath, expectedSessionId, expectedRecordCount) {
-  const warnings = [];
-  let st2;
-  try {
-    st2 = statSync5(jsonlPath);
-  } catch (e) {
-    warnings.push(`file missing after save \u2014 path=${jsonlPath} err=${e.message}`);
-    return warnings;
-  }
-  let summary;
-  try {
-    summary = summarizeJsonl(jsonlPath);
-  } catch (e) {
-    warnings.push(`file unreadable \u2014 path=${jsonlPath} size=${st2.size} err=${e.message}`);
-    return warnings;
-  }
-  if (summary.count !== expectedRecordCount) {
-    warnings.push(`record count mismatch \u2014 expected=${expectedRecordCount} actual=${summary.count} path=${jsonlPath} bytes=${st2.size}`);
-    return warnings;
-  }
-  try {
-    const firstRec = JSON.parse(summary.firstLine ?? "");
-    const lastRec = JSON.parse(summary.lastLine ?? "");
-    if (firstRec.sessionId !== expectedSessionId || lastRec.sessionId !== expectedSessionId) {
-      warnings.push(`sessionId drift \u2014 expected=${expectedSessionId} first=${firstRec.sessionId} last=${lastRec.sessionId}`);
-    }
-  } catch (e) {
-    warnings.push(`malformed JSONL \u2014 path=${jsonlPath} err=${e.message}`);
-  }
-  return warnings;
-}
-
-// src/session-persistence.ts
-var BRIDGE_SESSION_CUSTOM_TYPE = "claude-bridge-session";
-function fingerprintMessages(messages) {
-  const normalized = messages.map((message) => {
-    if (message.role === "assistant") {
-      return {
-        role: message.role,
-        provider: message.provider,
-        model: message.model,
-        content: message.content
-      };
-    }
-    return message;
-  });
-  return createHash4("sha256").update(JSON.stringify(normalized)).digest("hex");
-}
-function readBuiltSessionContext(sessionManager) {
-  const built = typeof sessionManager?.buildSessionContext === "function" ? sessionManager.buildSessionContext() : void 0;
-  return Array.isArray(built?.messages) ? { messages: withoutSystemMessages(built.messages) } : void 0;
-}
-function piContextLength(sessionManager) {
-  return readBuiltSessionContext(sessionManager)?.messages.length;
-}
-function latestPersistedBridgeSession(sessionManager) {
-  const entries = typeof sessionManager?.getEntries === "function" ? sessionManager.getEntries() : [];
-  if (!Array.isArray(entries)) return void 0;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (entry?.type !== "custom" || entry.customType !== BRIDGE_SESSION_CUSTOM_TYPE) continue;
-    const data = entry.data;
-    if (!data || typeof data.sessionId !== "string" || typeof data.cursor !== "number" || typeof data.cwd !== "string" || typeof data.fingerprint !== "string") continue;
-    return data;
-  }
-  return void 0;
-}
-function readPersistedToolNaming(sessionManager) {
-  return persistedToolNaming(latestPersistedBridgeSession(sessionManager));
-}
-var PROMPT_SNAPSHOT_ATTACHMENT = "prompt_snapshot";
-function readSessionRecords(jsonlPath) {
-  let text;
-  try {
-    text = readFileSync10(jsonlPath, "utf8");
-  } catch {
-    return void 0;
-  }
-  const records = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      records.push(JSON.parse(line));
-    } catch {
-    }
-  }
-  return records;
-}
-function lastPromptSnapshot(records) {
-  for (let i = records.length - 1; i >= 0; i--) {
-    const record2 = records[i];
-    if (record2?.type === "attachment" && record2.attachment?.type === PROMPT_SNAPSHOT_ATTACHMENT) return record2.attachment;
-  }
-  return void 0;
-}
-var BRIDGE_APPEND_MARKERS = ["# CLAUDE.md", "# Project memory", "The following skills provide specialized instructions"];
-function recordedAppendBlock(snapshot) {
-  const blocks = snapshot?.systemPrompt;
-  if (!Array.isArray(blocks)) return void 0;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    if (typeof block === "string" && BRIDGE_APPEND_MARKERS.some((marker) => block.includes(marker))) return block;
-  }
-  return void 0;
-}
-function nativeInstructionFiles(records) {
-  const loaded = /* @__PURE__ */ new Set();
-  for (const record2 of records) {
-    if (record2?.type !== "attachment" || record2.attachment?.type !== "instructions") continue;
-    const attachment = record2.attachment;
-    if (attachment.changed !== true) loaded.clear();
-    for (const file2 of Array.isArray(attachment.files) ? attachment.files : []) {
-      if (typeof file2?.path === "string") loaded.add(file2.path);
-    }
-    for (const path of Array.isArray(attachment.removed) ? attachment.removed : []) {
-      if (typeof path === "string") loaded.delete(path);
-    }
-  }
-  return loaded;
-}
-var nativeInstructionsBySession = /* @__PURE__ */ new Map();
-function sessionHasNativeInstructions(jsonlPath, records) {
-  const cached2 = nativeInstructionsBySession.get(jsonlPath);
-  if (cached2 !== void 0) return cached2;
-  const read = records ?? readSessionRecords(jsonlPath);
-  if (!read) return false;
-  const present = nativeInstructionFiles(read).size > 0;
-  nativeInstructionsBySession.set(jsonlPath, present);
-  return present;
-}
-var appendDeliveries = /* @__PURE__ */ new Map();
-function deliveredAppendBaseline(records) {
-  let snapshotIndex = -1;
-  for (let i = records.length - 1; i >= 0; i--) {
-    const record2 = records[i];
-    if (record2?.type === "attachment" && record2.attachment?.type === PROMPT_SNAPSHOT_ATTACHMENT) {
-      snapshotIndex = i;
-      break;
-    }
-  }
-  if (snapshotIndex < 0) return null;
-  const block = recordedAppendBlock(records[snapshotIndex].attachment);
-  if (block === void 0) return null;
-  for (let i = records.length - 1; i > snapshotIndex; i--) {
-    const record2 = records[i];
-    if (record2?.type !== "user") continue;
-    const text = leadingRecordText(record2.message?.content);
-    if (!text.startsWith(`<${APPEND_UPDATE_TAG}`)) continue;
-    const delivered = parseAppendUpdateBlock(text);
-    if (!delivered) continue;
-    if (delivered.fullText !== void 0) return { version: appendVersion(delivered.fullText), text: delivered.fullText };
-    if (delivered.version) return { version: delivered.version, text: loadAppendVersion(delivered.version) };
-    return { version: void 0, text: void 0 };
-  }
-  return { version: appendVersion(block), text: block };
-}
-function pendingAppendUpdate(jsonlPath, appendText) {
-  if (!appendText) return void 0;
-  let state = appendDeliveries.get(jsonlPath);
-  if (!state || state.pending) {
-    const records = readSessionRecords(jsonlPath);
-    state = { baseline: records ? deliveredAppendBaseline(records) : null };
-    appendDeliveries.set(jsonlPath, state);
-  }
-  if (!state.baseline) return void 0;
-  const version2 = appendVersion(appendText);
-  if (state.baseline.version === version2) return void 0;
-  const { block, mode } = buildAppendUpdate(state.baseline.text, appendText);
-  if (mode === "diff") storeAppendVersion(appendText);
-  state.pending = { version: version2, text: appendText };
-  debug(`pendingAppendUpdate: AGENTS.md, project memory, or skills changed since the model last received them; delivering a ${mode} update (${block.length} of ${appendText.length} chars) in the prompt`);
-  return { block, mode, version: version2, jsonlPath };
-}
-function confirmAppendUpdate(update) {
-  const state = appendDeliveries.get(update.jsonlPath);
-  if (!state?.pending || state.pending.version !== update.version) return;
-  state.baseline = { version: state.pending.version, text: state.pending.text };
-  state.pending = void 0;
-}
-function refreshSnapshotAppend(snapshot, appendText) {
-  const blocks = snapshot.systemPrompt;
-  if (!Array.isArray(blocks) || !appendText) return void 0;
-  let index = -1;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    if (typeof block !== "string") continue;
-    if (BRIDGE_APPEND_MARKERS.some((marker) => block.includes(marker))) {
-      index = i;
-      break;
-    }
-  }
-  if (index < 0) return void 0;
-  if (blocks[index] === appendText) return void 0;
-  const next = [...blocks];
-  next[index] = appendText;
-  return { ...snapshot, systemPrompt: next };
-}
-var ensuredAppend = /* @__PURE__ */ new Map();
-var pendingCleanStartAudit;
-function takePendingCleanStartAudit() {
-  const audit = pendingCleanStartAudit;
-  pendingCleanStartAudit = void 0;
-  return audit;
-}
-function syncAudit(path, detail, customToolNameToSdk, systemPromptAppend) {
-  const tools = customToolNameToSdk ? new Set(customToolNameToSdk.values()).size : void 0;
-  return {
-    path,
-    ...detail,
-    ...tools !== void 0 ? { tools } : {},
-    ...systemPromptAppend ? { appendDigest: createHash4("sha256").update(systemPromptAppend).digest("hex").slice(0, 12) } : {},
-    at: (/* @__PURE__ */ new Date()).toISOString()
-  };
-}
-function ensurePromptSnapshotAppend(jsonlPath, sessionId, appendText) {
-  if (!appendText) return;
-  const key = `${jsonlPath}`;
-  const digest2 = createHash4("sha256").update(appendText).digest("hex");
-  if (ensuredAppend.get(key) === digest2) return;
-  const records = readSessionRecords(jsonlPath);
-  if (!records) return;
-  const snapshot = lastPromptSnapshot(records);
-  if (!snapshot) {
-    ensuredAppend.set(key, digest2);
-    return;
-  }
-  const refreshed = refreshSnapshotAppend(snapshot, appendText);
-  if (refreshed) {
-    const ok2 = appendPromptSnapshotRecord(jsonlPath, sessionId, refreshed);
-    debug(`ensurePromptSnapshotAppend: ${ok2 ? "refreshed" : "FAILED to refresh"} the recorded append block for ${sessionId.slice(0, 8)} (AGENTS.md or skills changed)`);
-    if (!ok2) return;
-  }
-  ensuredAppend.set(key, digest2);
-}
-function verifyRecordChain(jsonlPath) {
-  const records = readSessionRecords(jsonlPath);
-  if (!records) return "unreadable";
-  const seen = /* @__PURE__ */ new Set();
-  let chained = 0;
-  for (const record2 of records) {
-    if (record2.type !== "user" && record2.type !== "assistant" && record2.type !== "attachment") continue;
-    if (record2.isSidechain === true) continue;
-    if (typeof record2.uuid !== "string") return `record without uuid (${record2.type})`;
-    const parent = record2.parentUuid;
-    if (parent != null) {
-      if (!seen.has(parent)) return `dangling parent ${String(parent).slice(0, 8)} on ${record2.type} ${record2.uuid.slice(0, 8)}`;
-    } else if (chained > 0) {
-      return `second chain root at ${record2.type} ${record2.uuid.slice(0, 8)}`;
-    }
-    seen.add(record2.uuid);
-    chained++;
-  }
-  return void 0;
-}
-function leadingRecordText(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const first = content.find((b) => b && b.type === "text" && typeof b.text === "string");
-  return first ? first.text : "";
-}
-function recordText(content) {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
-}
-function toolResultIds2(content) {
-  if (!Array.isArray(content)) return [];
-  return content.filter((b) => b && b.type === "tool_result" && typeof b.tool_use_id === "string").map((b) => b.tool_use_id);
-}
-function sameSet(left, right) {
-  if (left.length !== right.length) return false;
-  const set3 = new Set(left);
-  return right.every((id) => set3.has(id));
-}
-function alignNativePrefix(records, messages) {
-  let best = { recordCount: 0, messageCount: 0 };
-  const ids = /* @__PURE__ */ new Map();
-  let r = 0;
-  let openToolCalls = false;
-  const nextMessageRecord = () => {
-    while (r < records.length && records[r]?.type !== "user" && records[r]?.type !== "assistant") r++;
-    return r;
-  };
-  for (let p = 0; p < messages.length; p++) {
-    const msg = messages[p];
-    if (msg.role === "user") {
-      nextMessageRecord();
-      const rec = records[r];
-      if (!rec || rec.type !== "user" || toolResultIds2(rec.message?.content).length > 0) break;
-      const piText = recordText(msg.content).trim();
-      const ccText = recordText(rec.message?.content);
-      if (piText.length === 0 || !ccText.includes(piText)) break;
-      r++;
-    } else if (msg.role === "assistant") {
-      nextMessageRecord();
-      const first = records[r];
-      if (!first || first.type !== "assistant") break;
-      const messageId = first.message?.id;
-      const toolUses2 = [];
-      let consumed = 0;
-      while (r < records.length) {
-        const rec = records[r];
-        if (rec.type !== "assistant") break;
-        if (consumed > 0 && (!messageId || rec.message?.id !== messageId)) break;
-        for (const block of Array.isArray(rec.message?.content) ? rec.message.content : []) {
-          if (block?.type === "tool_use" && typeof block.id === "string") toolUses2.push(block.id);
-        }
-        consumed++;
-        r++;
-      }
-      const piCalls = (Array.isArray(msg.content) ? msg.content : []).filter((b) => b?.type === "toolCall" && typeof b.id === "string").map((b) => sanitizeToolId(b.id, ids));
-      if (!sameSet(piCalls, toolUses2)) break;
-      openToolCalls = piCalls.length > 0;
-    } else if (msg.role === "toolResult") {
-      const pending = /* @__PURE__ */ new Set();
-      let q = p;
-      for (; q < messages.length && messages[q].role === "toolResult"; q++) {
-        pending.add(sanitizeToolId(messages[q].toolCallId, ids));
-      }
-      let ok2 = true;
-      while (pending.size > 0) {
-        nextMessageRecord();
-        const rec = records[r];
-        const found = rec && rec.type === "user" ? toolResultIds2(rec.message?.content) : [];
-        if (found.length === 0 || !found.every((id) => pending.has(id))) {
-          ok2 = false;
-          break;
-        }
-        for (const id of found) pending.delete(id);
-        r++;
-      }
-      if (!ok2) break;
-      p = q - 1;
-      openToolCalls = false;
-    } else {
-      break;
-    }
-    const next = messages[p + 1];
-    if (msg.role !== "user" && !openToolCalls && (next === void 0 || next.role === "user")) best = { recordCount: r, messageCount: p + 1 };
-  }
-  return best;
-}
-function appendPromptSnapshotRecord(jsonlPath, sessionId, attachment) {
-  try {
-    const text = readFileSync10(jsonlPath, "utf8");
-    const lines = text.split("\n").filter((line) => line.trim().length > 0);
-    let parentUuid = null;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      let candidate;
-      try {
-        candidate = JSON.parse(lines[i]);
-      } catch {
-        continue;
-      }
-      if ((candidate.type === "user" || candidate.type === "assistant" || candidate.type === "attachment") && typeof candidate.uuid === "string" && !candidate.isSidechain) {
-        parentUuid = candidate.uuid;
-        break;
-      }
-    }
-    if (parentUuid === null && lines.length > 0) {
-      debug("appendPromptSnapshotRecord: no chained record to parent to; skipping");
-      return false;
-    }
-    const record2 = {
-      parentUuid,
-      isSidechain: false,
-      attachment,
-      type: "attachment",
-      uuid: randomUUID3(),
-      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      sessionId
-    };
-    appendFileSync4(jsonlPath, `${text.endsWith("\n") || text.length === 0 ? "" : "\n"}${JSON.stringify(record2)}
-`, "utf8");
-    return true;
-  } catch (error51) {
-    debug("appendPromptSnapshotRecord failed:", error51);
-    return false;
-  }
-}
-function claudeSessionExists(sessionId, cwd, claudeConfigDir) {
-  try {
-    const session = openSession({ sessionId, projectPath: cwd, claudeDir: claudeConfigDir });
-    statSync6(session.jsonlPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function canonicalize(p) {
-  if (!p) return void 0;
-  try {
-    return realpathSync5.native(p);
-  } catch {
-    return pathResolve(p);
-  }
-}
-function shouldRestorePersistedBridgeEntry(persisted, currentPiSessionId, currentCwd) {
-  if (!persisted.piSessionId) return "missing piSessionId";
-  if (currentPiSessionId && persisted.piSessionId !== currentPiSessionId) {
-    return `piSessionId mismatch (persisted=${persisted.piSessionId} current=${currentPiSessionId})`;
-  }
-  if (currentCwd && canonicalize(persisted.cwd) !== canonicalize(currentCwd)) {
-    return `cwd mismatch (persisted=${persisted.cwd} current=${currentCwd})`;
-  }
-  return void 0;
-}
-function restoreSharedSessionFromPi(ctx2) {
-  const persisted = latestPersistedBridgeSession(ctx2.sessionManager);
-  if (!persisted) return;
-  const currentPiSessionId = typeof ctx2.sessionManager?.getSessionId === "function" ? ctx2.sessionManager.getSessionId() : void 0;
-  const currentCwd = typeof ctx2.sessionManager?.getCwd === "function" ? ctx2.sessionManager.getCwd() : ctx2.cwd;
-  const rejection = shouldRestorePersistedBridgeEntry(persisted, currentPiSessionId, currentCwd);
-  if (rejection) {
-    debug(`restoreSharedSession: ${rejection} \u2014 forcing rebuild`);
-    return;
-  }
-  const built = readBuiltSessionContext(ctx2.sessionManager);
-  if (!built) return;
-  const cursor = Math.max(0, Math.min(persisted.cursor, built.messages.length));
-  const fingerprint = fingerprintMessages(built.messages.slice(0, cursor));
-  if (fingerprint !== persisted.fingerprint) {
-    debug(`restoreSharedSession: fingerprint mismatch for ${persisted.sessionId.slice(0, 8)}`);
-    return;
-  }
-  if (!claudeSessionExists(persisted.sessionId, persisted.cwd, persisted.claudeConfigDir)) {
-    debug(`restoreSharedSession: Claude session missing for ${persisted.sessionId.slice(0, 8)}`);
-    return;
-  }
-  setSharedSession({
-    sessionId: persisted.sessionId,
-    cursor,
-    cwd: persisted.cwd,
-    ...persisted.accountProfileId ? { accountProfileId: persisted.accountProfileId } : {},
-    ...persisted.claudeConfigDir ? { claudeConfigDir: persisted.claudeConfigDir } : {}
-  });
-  debug(`restoreSharedSession: restored ${persisted.sessionId.slice(0, 8)}, cursor=${cursor}`);
-}
-var scheduledPersistenceTimers = /* @__PURE__ */ new Set();
-function cancelScheduledSessionPersistence() {
-  for (const timer of scheduledPersistenceTimers) clearTimeout(timer);
-  scheduledPersistenceTimers.clear();
-}
-function schedulePersistSharedSession(ctxLike) {
-  if (!extensionApi || !sharedSession || !ctxLike?.sessionManager) return;
-  const sessionManager = ctxLike.sessionManager;
-  const snapshot = { ...sharedSession };
-  const naming = sessionToolNaming;
-  const timer = setTimeout(() => {
-    scheduledPersistenceTimers.delete(timer);
-    try {
-      const built = readBuiltSessionContext(sessionManager);
-      if (!built) return;
-      const cursor = Math.max(0, Math.min(snapshot.cursor, built.messages.length));
-      const data = {
-        ...snapshot,
-        cursor,
-        fingerprint: fingerprintMessages(built.messages.slice(0, cursor)),
-        piSessionId: typeof sessionManager?.getSessionId === "function" ? sessionManager.getSessionId() : void 0,
-        ...naming ? { toolNaming: naming } : {},
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      extensionApi?.appendEntry(BRIDGE_SESSION_CUSTOM_TYPE, data);
-      debug(`persistSharedSession: saved ${data.sessionId.slice(0, 8)}, cursor=${data.cursor}`);
-    } catch (error51) {
-      debug("persistSharedSession failed:", error51);
-    }
-  }, 0);
-  scheduledPersistenceTimers.add(timer);
-  timer.unref?.();
-}
-function convertAndImportMessages(session, messages, customToolNameToSdk, cwd) {
-  const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, customToolNameToSdk);
-  debug(`convertAndImportMessages: ${messages.length} pi msgs \u2192 ${anthropicMessages.length} anthropic msgs`);
-  debug(`convertAndImportMessages: imported roles:`, anthropicMessages.map((m, i) => {
-    const c2 = m.content;
-    if (typeof c2 === "string") return `[${i}]${m.role}:text`;
-    if (Array.isArray(c2)) return `[${i}]${m.role}:${c2.map((b) => b.type).join("+")}`;
-    return `[${i}]${m.role}:?`;
-  }).join(" "));
-  if (sanitizedIds.size > 0) {
-    debug(
-      `convertAndImportMessages: sanitized ${sanitizedIds.size} tool IDs:`,
-      [...sanitizedIds.entries()].map(([orig, clean]) => orig === clean ? orig : `${orig}\u2192${clean}`).join(", ")
-    );
-  }
-  const recoveredToolResults = recoverLaterToolResults(anthropicMessages);
-  if (recoveredToolResults.length > 0) {
-    debug(
-      `convertAndImportMessages: recovered ${recoveredToolResults.length} later tool result(s) for original parallel batch`,
-      recoveredToolResults.map((item) => item.id).join(", ")
-    );
-  }
-  const missingToolResults = findUnpairedToolUses(anthropicMessages);
-  if (missingToolResults.length > 0) insertLostToolResultPlaceholders(anthropicMessages, missingToolResults);
-  const repaired = repairToolPairing(anthropicMessages);
-  if (missingToolResults.length > 0) {
-    reportSyntheticToolResultRepair(missingToolResults, {
-      cwd,
-      messageCount: messages.length,
-      anthropicMessageCount: anthropicMessages.length,
-      sessionId: session.sessionId,
-      jsonlPath: session.jsonlPath
-    });
-  }
-  if (repaired.length !== anthropicMessages.length) {
-    debug(`convertAndImportMessages: repairToolPairing ${anthropicMessages.length} \u2192 ${repaired.length} msgs`);
-  }
-  if (repaired.length) session.importMessages(repaired);
-}
-function verifyWrittenSession2(jsonlPath, expectedSessionId, expectedRecordCount, cwd, claudeConfigDir) {
-  const warnings = verifyWrittenSession(jsonlPath, expectedSessionId, expectedRecordCount);
-  for (const msg of warnings) {
-    debug(`WARNING session verify: ${msg}`);
-    piUI?.notify(
-      `Session file issue: ${msg}
-cwd=${cwd} realpath=${safeRealpath(cwd)} CLAUDE_CONFIG_DIR=${claudeConfigDir ?? "(unset)"}
-Please copy and paste this message into a new issue at https://github.com/elidickinson/pi-claude-bridge/issues/new` + (DEBUG ? ` and attach ${DEBUG_LOG_PATH}` : ` (rerun with CLAUDE_BRIDGE_DEBUG=1 to capture a debug log)`),
-      "warning"
-    );
-    diagDump("session_verify_fail", { msg, jsonlPath, cwd, realpath: safeRealpath(cwd), claudeConfigDir: claudeConfigDir ?? null });
-  }
-}
-function safeRealpath(p) {
-  try {
-    return realpathSync5(p);
-  } catch (e) {
-    return `<failed: ${e.message}>`;
-  }
-}
-function debugSessionPaths(label, cwd, jsonlPath, claudeConfigDir) {
-  const realCwd = safeRealpath(cwd);
-  let fileSize = null;
-  let fileExists = false;
-  try {
-    const st2 = statSync6(jsonlPath);
-    fileExists = true;
-    fileSize = st2.size;
-  } catch {
-  }
-  debug(`${label}: cwd=${cwd}`);
-  if (realCwd !== cwd) debug(`${label}: realpath(cwd)=${realCwd} (DIFFERS \u2014 symlink-resolved path is what CC SDK uses)`);
-  debug(`${label}: jsonlPath=${jsonlPath}`);
-  debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
-  debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeConfigDir ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
-}
-function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account, dropTrailing = 1, systemPromptAppend) {
-  const priorMessages = messages.slice(0, messages.length - dropTrailing);
-  const accountProfileId = account?.accountProfileId;
-  const claudeConfigDir = account?.claudeConfigDir;
-  const sameAccount = Boolean(
-    sharedSession && sharedSession.accountProfileId === accountProfileId && sharedSession.claudeConfigDir === claudeConfigDir
-  );
-  if (sharedSession && sameAccount && !sharedSession.needsRebuild) {
-    const missed = priorMessages.slice(sharedSession.cursor);
-    const trailingAssistantOnly = missed.length === 1 && missed[0].role === "assistant";
-    if (missed.length === 0 || trailingAssistantOnly) {
-      const jsonlPath = getSessionPath(sharedSession.sessionId, normalizeProjectPath(cwd), claudeConfigDir);
-      const appendUpdate2 = pendingAppendUpdate(jsonlPath, systemPromptAppend);
-      const nativeInstructions2 = sessionHasNativeInstructions(jsonlPath);
-      setSharedSession({
-        ...sharedSession,
-        ...trailingAssistantOnly ? { cursor: priorMessages.length, cwd } : {},
-        lastSync: syncAudit("reuse", { priors: priorMessages.length, ...appendUpdate2 ? { appendDelivered: true } : {} }, customToolNameToSdk, systemPromptAppend)
-      });
-      debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${sharedSession.sessionId.slice(0, 8)}, cursor=${sharedSession.cursor}`);
-      debug(`syncResult: path=reuse sessionId=${sharedSession.sessionId} cursor=${sharedSession.cursor} account=${accountProfileId ?? "default"}`);
-      return { sessionId: sharedSession.sessionId, nativeInstructions: nativeInstructions2, ...appendUpdate2 ? { appendUpdate: appendUpdate2 } : {} };
-    }
-  }
-  if (priorMessages.length === 0) {
-    debug(`Case 1: clean start, ${messages.length} total messages, account=${accountProfileId ?? "default"}`);
-    debug(`syncResult: path=clean-start`);
-    pendingCleanStartAudit = syncAudit("clean", {}, customToolNameToSdk, systemPromptAppend);
-    return { sessionId: null, nativeInstructions: false };
-  }
-  const rebuildReason = sharedSession?.needsRebuild ? sharedSession.rebuildReason ?? "marked" : !sharedSession ? "first" : !sameAccount ? "account-rotation" : "drift";
-  const replacedSessionId = sharedSession?.sessionId;
-  const previousSessionId = sameAccount ? sharedSession?.sessionId : void 0;
-  const previousCursor = sameAccount ? sharedSession?.cursor ?? 0 : 0;
-  const preserveId = previousSessionId !== void 0 && !sharedSession?.forceRotate;
-  const oldRecords = sharedSession ? readSessionRecords(getSessionPath(sharedSession.sessionId, normalizeProjectPath(sharedSession.cwd), sharedSession.claudeConfigDir)) : void 0;
-  const carriedPromptSnapshot = oldRecords ? lastPromptSnapshot(oldRecords) : void 0;
-  const aligned = oldRecords && oldRecords.length > 0 ? alignNativePrefix(oldRecords, priorMessages) : { recordCount: 0, messageCount: 0 };
-  const carriedRecords = aligned.messageCount > 0 ? oldRecords.slice(0, aligned.recordCount) : [];
-  if (preserveId) {
-    deleteSession(previousSessionId, cwd, claudeConfigDir);
-  }
-  let session = createSession({
-    projectPath: cwd,
-    claudeDir: claudeConfigDir,
-    ...preserveId ? { sessionId: previousSessionId } : {},
-    ...modelId ? { model: modelId } : {}
-  });
-  let coveredMessages = 0;
-  if (carriedRecords.length > 0) {
-    try {
-      if (!("_lastUuid" in session)) throw new Error("cc-session-io Session no longer exposes _lastUuid; cannot chain a converted tail after carried records");
-      for (const record2 of carriedRecords) session.dangerousAppendRecord(record2);
-      for (let i = carriedRecords.length - 1; i >= 0; i--) {
-        const record2 = carriedRecords[i];
-        if (record2.type === "user" || record2.type === "assistant" || record2.type === "attachment") {
-          session._lastUuid = record2.uuid ?? null;
-          break;
-        }
-      }
-      coveredMessages = aligned.messageCount;
-      debug(`Case 4: carried ${carriedRecords.length} native records covering ${coveredMessages}/${priorMessages.length} pi messages verbatim`);
-    } catch (error51) {
-      debug("Case 4: native prefix carry failed, converting the whole history:", error51);
-      coveredMessages = 0;
-      session = createSession({
-        projectPath: cwd,
-        claudeDir: claudeConfigDir,
-        sessionId: session.sessionId,
-        ...modelId ? { model: modelId } : {}
-      });
-    }
-  }
-  convertAndImportMessages(session, priorMessages.slice(coveredMessages), customToolNameToSdk, cwd);
-  session.save();
-  verifyWrittenSession2(session.jsonlPath, session.sessionId, session.records.length, cwd, claudeConfigDir);
-  if (coveredMessages > 0) {
-    const chainProblem = verifyRecordChain(session.jsonlPath);
-    if (chainProblem) {
-      debug(`Case 4: carried prefix failed chain verification (${chainProblem}); rewriting ${session.sessionId.slice(0, 8)} from pi history`);
-      diagDump("native_prefix_carry_rejected", { reason: chainProblem, carried: carriedRecords.length, covered: coveredMessages, sessionId: session.sessionId });
-      deleteSession(session.sessionId, cwd, claudeConfigDir);
-      session = createSession({ projectPath: cwd, claudeDir: claudeConfigDir, sessionId: session.sessionId, ...modelId ? { model: modelId } : {} });
-      convertAndImportMessages(session, priorMessages, customToolNameToSdk, cwd);
-      session.save();
-      verifyWrittenSession2(session.jsonlPath, session.sessionId, session.records.length, cwd, claudeConfigDir);
-      coveredMessages = 0;
-    }
-  }
-  const carriedIncludesSnapshot = coveredMessages > 0 && Boolean(lastPromptSnapshot(carriedRecords));
-  if (carriedPromptSnapshot && !carriedIncludesSnapshot) {
-    const carried = appendPromptSnapshotRecord(session.jsonlPath, session.sessionId, carriedPromptSnapshot);
-    debug(`Case 4: ${carried ? "carried" : "FAILED to carry"} the CLI prompt_snapshot record into rebuilt session ${session.sessionId.slice(0, 8)}`);
-  }
-  ensuredAppend.delete(session.jsonlPath);
-  appendDeliveries.delete(session.jsonlPath);
-  const nativeInstructions = coveredMessages > 0 && nativeInstructionFiles(carriedRecords).size > 0;
-  nativeInstructionsBySession.set(session.jsonlPath, nativeInstructions);
-  const carriedPrefix = coveredMessages > 0;
-  let appendUpdate;
-  if (carriedPrefix) {
-    appendUpdate = pendingAppendUpdate(session.jsonlPath, systemPromptAppend);
-  } else {
-    ensurePromptSnapshotAppend(session.jsonlPath, session.sessionId, systemPromptAppend);
-  }
-  setSharedSession({
-    sessionId: session.sessionId,
-    cursor: priorMessages.length,
-    cwd,
-    ...accountProfileId ? { accountProfileId } : {},
-    ...claudeConfigDir ? { claudeConfigDir } : {},
-    lastSync: syncAudit("rebuild", {
-      reason: rebuildReason,
-      priors: priorMessages.length,
-      missed: Math.max(0, priorMessages.length - previousCursor),
-      carried: coveredMessages > 0 ? carriedRecords.length : 0,
-      covered: coveredMessages,
-      rotated: !preserveId,
-      ...appendUpdate ? { appendDelivered: true } : {}
-    }, customToolNameToSdk, systemPromptAppend)
-  });
-  if (!replacedSessionId) {
-    debug(`Case 2: first turn with ${priorMessages.length} prior messages \u2192 session ${session.sessionId.slice(0, 8)}, ${session.messages.length} records`);
-  } else if (!sameAccount) {
-    debug(`Case 4 account-rotation: ${priorMessages.length} prior messages \u2192 new session ${session.sessionId.slice(0, 8)} for account ${accountProfileId ?? "default"} (replaced ${replacedSessionId.slice(0, 8)})`);
-  } else if (preserveId) {
-    const missedCount = priorMessages.length - previousCursor;
-    debug(`Case 4: ${missedCount} missed messages, ${priorMessages.length} total \u2192 rewrote session ${session.sessionId.slice(0, 8)} (same id), ${session.messages.length} records`);
-  } else {
-    debug(`Case 4 post-abort: ${priorMessages.length} total \u2192 new session ${session.sessionId.slice(0, 8)} (was ${previousSessionId.slice(0, 8)}, rotated to avoid race with orphan writer), ${session.messages.length} records`);
-  }
-  debugSessionPaths(`${session.sessionId.slice(0, 8)}`, cwd, session.jsonlPath, claudeConfigDir);
-  debug(`syncResult: path=rebuild sessionId=${session.sessionId} priors=${priorMessages.length} account=${accountProfileId ?? "default"} ${!replacedSessionId ? "first" : preserveId ? "preserved" : "rotated"} reason=${rebuildReason}`);
-  return { sessionId: session.sessionId, nativeInstructions, ...appendUpdate ? { appendUpdate } : {} };
 }
 
 // src/stream-idle-watchdog.ts
@@ -55601,7 +55762,7 @@ function streamWithContext(model, context, options) {
   const strictMcpConfigEnabled = !appendSystemPrompt && providerSettings.strictMcpConfig !== false;
   const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
   const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : void 0;
-  const { sessionId: resumeSessionId, appendUpdate, nativeInstructions } = syncSharedSession(
+  const { sessionId: resumeSessionId, appendUpdate: syncedAppendUpdate, nativeInstructions, rendersSnapshot } = syncSharedSession(
     context.messages,
     cwd,
     customToolNameToSdk,
@@ -55610,6 +55771,21 @@ function streamWithContext(model, context, options) {
     isContinuation ? 0 : trailingUserCount(context.messages),
     systemPromptAppend
   );
+  let appendUpdate = syncedAppendUpdate;
+  let snapshotAppend = systemPromptAppend;
+  if (rendersSnapshot && systemPromptAppend && !appendUpdate && snapshotReuseEnabled(providerSettings.snapshotReuse)) {
+    const reuse = findSnapshotReuse({
+      projectDir: getProjectDir(cwd, account?.configDir),
+      current: systemPromptAppend,
+      modelId: queryModel.id,
+      toolNames: customToolNameToSdk.values(),
+      ...resumeSessionId ? { excludeSessionIds: [resumeSessionId] } : {}
+    });
+    if (reuse) {
+      snapshotAppend = reuse.base;
+      appendUpdate = reuse.update;
+    }
+  }
   const initialBlocks = promptBlocks ?? [{ type: "text", text: promptText }];
   if (appendUpdate) {
     initialBlocks.unshift({ type: "text", text: appendUpdate.block });
@@ -55658,7 +55834,7 @@ function streamWithContext(model, context, options) {
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
-      append: systemPromptAppend ? systemPromptAppend : void 0,
+      append: snapshotAppend ? snapshotAppend : void 0,
       snapshot: true
     },
     extraArgs,

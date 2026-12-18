@@ -206,8 +206,38 @@ export function deliveredAppendBaseline(records: RawSessionRecord[]): AppendDeli
 		if (delivered.version) return { version: delivered.version, text: loadAppendVersion(delivered.version) };
 		return { version: undefined, text: undefined };
 	}
+	// The CLI records a new session's snapshot after the prompt of the launch
+	// that rendered it, and records the same snapshot again after the first
+	// response of that launch (Claude Code 2.1.351). A session started on a
+	// sibling's recorded append (snapshot-reuse.ts) carries its update in that
+	// prompt: the nearest message record before the first of those copies, with
+	// no response in between.
+	let launchSnapshot = snapshotIndex;
+	for (let i = snapshotIndex - 1; i >= 0; i--) {
+		const record = records[i];
+		if (record?.type === "user") break;
+		if (record?.type === "attachment" && record.attachment?.type === PROMPT_SNAPSHOT_ATTACHMENT) {
+			if (JSON.stringify(record.attachment.systemPrompt) !== JSON.stringify(records[snapshotIndex].attachment?.systemPrompt)) break;
+			launchSnapshot = i;
+		}
+	}
+	for (let i = launchSnapshot - 1; i >= 0; i--) {
+		const record = records[i];
+		if (record?.type === "assistant") break;
+		if (record?.type !== "user") continue;
+		const text = leadingRecordText(record.message?.content);
+		if (!text.startsWith(`<${APPEND_UPDATE_TAG}`)) break;
+		const delivered = parseAppendUpdateBlock(text);
+		if (!delivered) break;
+		if (delivered.fullText !== undefined) return { version: appendVersion(delivered.fullText), text: delivered.fullText };
+		if (delivered.version) return { version: delivered.version, text: loadAppendVersion(delivered.version) };
+		break;
+	}
 	return { version: appendVersion(block), text: block };
 }
+
+/** A full rewrite keeps its carried snapshot when the update to the current append is a part diff no larger than this share of it (the same limit as snapshot-reuse.ts). */
+export const KEEP_SNAPSHOT_MAX_UPDATE_SHARE = 0.15;
 
 export interface PendingAppendUpdate {
 	/** The <system_prompt_update> block to prepend to the prompt. */
@@ -704,6 +734,8 @@ interface SyncResult {
 	appendUpdate?: PendingAppendUpdate;
 	/** The resumed transcript already carries AGENTS.md attached by the CLI's own loader (see sessionHasNativeInstructions). */
 	nativeInstructions: boolean;
+	/** The CLI will render and record a new system prompt on this launch (no recorded snapshot to replay), so the append passed now becomes the session's snapshot (snapshot-reuse.ts). */
+	rendersSnapshot?: boolean;
 }
 
 /**
@@ -834,7 +866,7 @@ export function syncSharedSession(
 		debug(`Case 1: clean start, ${messages.length} total messages, account=${accountProfileId ?? "default"}`);
 		debug(`syncResult: path=clean-start`);
 		pendingCleanStartAudit = syncAudit("clean", {}, customToolNameToSdk, systemPromptAppend);
-		return { sessionId: null, nativeInstructions: false };
+		return { sessionId: null, nativeInstructions: false, rendersSnapshot: true };
 	}
 	const rebuildReason = sharedSession?.needsRebuild
 		? sharedSession.rebuildReason ?? "marked"
@@ -933,14 +965,25 @@ export function syncSharedSession(
 	nativeInstructionsBySession.set(session.jsonlPath, nativeInstructions);
 	// A rebuild that carried native records still has a chance at the cached
 	// prefix, so its snapshot is left as recorded and an append change is
-	// delivered in the prompt like the reuse path. A full rewrite has already
-	// lost the cache, so the recorded snapshot is simply brought up to date.
+	// delivered in the prompt like the reuse path. A full rewrite has lost the
+	// conversation's cache but not the system prompt's: the tool declarations
+	// and the recorded system prompt are cached on their own (a compaction
+	// rebuild of a session started on a sibling's prompt read 44,377 and wrote
+	// 210,444 tokens when its snapshot was refreshed, 2026-12-18). So the
+	// carried snapshot is kept and a small part diff rides in the prompt; only
+	// a large or reordering change brings the recorded snapshot up to date.
 	const carriedPrefix = coveredMessages > 0;
 	let appendUpdate: SyncResult["appendUpdate"];
 	if (carriedPrefix) {
 		appendUpdate = pendingAppendUpdate(session.jsonlPath, systemPromptAppend);
 	} else {
-		ensurePromptSnapshotAppend(session.jsonlPath, session.sessionId, systemPromptAppend);
+		const update = carriedPromptSnapshot ? pendingAppendUpdate(session.jsonlPath, systemPromptAppend) : undefined;
+		if (update && update.mode === "diff" && systemPromptAppend && update.block.length <= systemPromptAppend.length * KEEP_SNAPSHOT_MAX_UPDATE_SHARE) {
+			appendUpdate = update;
+		} else {
+			appendDeliveries.delete(session.jsonlPath);
+			ensurePromptSnapshotAppend(session.jsonlPath, session.sessionId, systemPromptAppend);
+		}
 	}
 	setSharedSession({
 		sessionId: session.sessionId,
@@ -970,5 +1013,7 @@ export function syncSharedSession(
 	}
 	debugSessionPaths(`${session.sessionId.slice(0, 8)}`, cwd, session.jsonlPath, claudeConfigDir);
 	debug(`syncResult: path=rebuild sessionId=${session.sessionId} priors=${priorMessages.length} account=${accountProfileId ?? "default"} ${!replacedSessionId ? "first" : preserveId ? "preserved" : "rotated"} reason=${rebuildReason}`);
-	return { sessionId: session.sessionId, nativeInstructions, ...(appendUpdate ? { appendUpdate } : {}) };
+	// Neither a carried record nor the carried snapshot: the CLI records a fresh prompt on this launch.
+	const rendersSnapshot = !carriedPromptSnapshot && !carriedIncludesSnapshot;
+	return { sessionId: session.sessionId, nativeInstructions, ...(appendUpdate ? { appendUpdate } : {}), ...(rendersSnapshot ? { rendersSnapshot } : {}) };
 }
