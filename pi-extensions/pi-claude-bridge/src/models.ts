@@ -14,6 +14,13 @@ export const FABLE_5_2_MODEL_ID = "claude-fable-5-2";
 // Fable is the reason for the subscription; when its allowance is spent the
 // session waits for the reset.
 export const OPUS_5_5_MODEL_ID = "claude-opus-5-5";
+// Opus 5.6 and Sonnet 5.6 (2026-12-21, Claude Code 2.1.354+ / Agent SDK
+// 0.3.354+): listed ahead of their 5.5 entries so the `opus` and `sonnet`
+// shortcuts resolve to 5.6; the 5.5 ids stay registered for saved sessions.
+// 5.6 thinking blocks are bound to the conversation prefix and the producing
+// account; Claude Code itself retries a binding rejection without them.
+export const OPUS_5_6_MODEL_ID = "claude-opus-5-6";
+export const SONNET_5_6_MODEL_ID = "claude-sonnet-5-6";
 export const OPUS_4_8_MODEL_ID = "claude-opus-4-8";
 export const OPUS_5_MODEL_ID = "claude-opus-5";
 export const SONNET_5_MODEL_ID = "claude-sonnet-5";
@@ -22,11 +29,13 @@ export const MODEL_IDS_IN_ORDER = [
 	FABLE_MODEL_ID,
 	FABLE_5_2_MODEL_ID,
 	FABLE_5_MODEL_ID,
+	OPUS_5_6_MODEL_ID,
 	OPUS_5_5_MODEL_ID,
 	OPUS_4_8_MODEL_ID,
 	OPUS_5_MODEL_ID,
 	"claude-opus-4-7",
 	"claude-opus-4-6",
+	SONNET_5_6_MODEL_ID,
 	"claude-sonnet-5-5",
 	SONNET_5_MODEL_ID,
 	"claude-sonnet-4-6",
@@ -54,11 +63,13 @@ const CLAUDE_FIVE_LEVEL_EFFORT_MAP = {
 	max: "max",
 };
 const CLAUDE_FIVE_LEVEL_MODEL_IDS = new Set([
+	SONNET_5_6_MODEL_ID,
 	"claude-sonnet-5-5",
 	"claude-haiku-5-5",
 	FABLE_MODEL_ID,
 	FABLE_5_2_MODEL_ID,
 	FABLE_5_MODEL_ID,
+	OPUS_5_6_MODEL_ID,
 	OPUS_5_5_MODEL_ID,
 	OPUS_4_8_MODEL_ID,
 	OPUS_5_MODEL_ID,
@@ -86,6 +97,15 @@ const FALLBACK_MODELS: Record<string, BridgeModelMetadata> = {
 	[FABLE_5_MODEL_ID]: {
 		id: FABLE_5_MODEL_ID,
 		name: "Claude Fable 5",
+		reasoning: true,
+		thinkingLevelMap: CLAUDE_FIVE_LEVEL_EFFORT_MAP,
+		input: ["text", "image"],
+		contextWindow: 1000000,
+		maxTokens: 128000,
+	},
+	[OPUS_5_6_MODEL_ID]: {
+		id: OPUS_5_6_MODEL_ID,
+		name: "Claude Opus 5.6",
 		reasoning: true,
 		thinkingLevelMap: CLAUDE_FIVE_LEVEL_EFFORT_MAP,
 		input: ["text", "image"],
@@ -124,6 +144,15 @@ const FALLBACK_MODELS: Record<string, BridgeModelMetadata> = {
 		name: "Claude Sonnet 5",
 		reasoning: true,
 		thinkingLevelMap: { xhigh: "xhigh", max: "max" },
+		input: ["text", "image"],
+		contextWindow: 1000000,
+		maxTokens: 128000,
+	},
+	[SONNET_5_6_MODEL_ID]: {
+		id: SONNET_5_6_MODEL_ID,
+		name: "Claude Sonnet 5.6",
+		reasoning: true,
+		thinkingLevelMap: CLAUDE_FIVE_LEVEL_EFFORT_MAP,
 		input: ["text", "image"],
 		contextWindow: 1000000,
 		maxTokens: 128000,

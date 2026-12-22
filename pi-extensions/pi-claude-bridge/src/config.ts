@@ -85,7 +85,7 @@ export interface Config {
 		modelEffortOverrides?: Record<string, BridgeEffortLevel>;
 		/**
 		 * Compaction and branch summaries of a session on the key model are written
-		 * by another bridge model, e.g. {"claude-fable-*":{"model":"claude-opus-5-5","effort":"high"}}.
+		 * by another bridge model, e.g. {"claude-fable-*":{"model":"claude-opus-5-6","effort":"high"}}.
 		 * A key ending in `*` matches every model id starting with the rest (later
 		 * Fable versions included); an exact key wins over it.
 		 * The session's own model writes the summary when the substitute has no
@@ -94,7 +94,7 @@ export interface Config {
 		summaryModelOverrides?: Record<string, SummaryModelOverride>;
 		/**
 		 * Side questions (/btw) are answered by this bridge model whatever the
-		 * session model is, e.g. {"model":"claude-sonnet-5-5","effort":"high"}.
+		 * session model is, e.g. {"model":"claude-sonnet-5-6","effort":"high"}.
 		 * The session's own model answers when this is unset, names the session
 		 * model, or fails.
 		 */

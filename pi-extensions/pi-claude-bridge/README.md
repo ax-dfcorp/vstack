@@ -11,7 +11,7 @@ Forked from [`elidickinson/pi-claude-bridge`](https://github.com/elidickinson/pi
 
 ## Highlights
 
-- Claude Fable 5.1, Fable 5, Opus 5.5, Opus 4.8, Opus 5, older Opus/Sonnet releases, and Haiku in `/model`. `/model fable` selects Fable 5.1; `/model opus` selects Opus 5.5.
+- Claude Fable 5.1, Fable 5.2, Fable 5, Opus 5.6, Opus 5.5, Opus 4.8, Opus 5, Sonnet 5.6, Sonnet 5.5, older Opus/Sonnet releases, and Haiku in `/model`. `/model fable` selects Fable 5.1; `/model opus` selects Opus 5.6; `/model sonnet` selects Sonnet 5.6.
 - Pi tool calls run on Pi; Claude Code handles reasoning.
 - Tool-use turns block until Pi-delivered tool results reach Claude Code, including persistent subagent panes.
 - Steering lands inside the running turn: a message sent while Claude is working reaches it at the next tool boundary, not after the whole run finishes.
@@ -93,7 +93,7 @@ The bridge also reads `claude-bridge.json` (`~/.pi/agent/claude-bridge.json`, an
 | Fast mode | Enable Claude Code fast mode for bridge requests when the selected model and account support it. |
 | Force Claude effort | Override Pi's thinking-level mapping for every claude-bridge request. `none` keeps Pi's selected level; `max` sends Claude Code `--effort max`. |
 | Model effort overrides | JSON object mapping model IDs to Claude Code efforts, e.g. `{"claude-opus-4-8":"max"}`. Per-model entries beat the global force setting. |
-| Summary model overrides | JSON object naming the model that writes compaction and branch summaries for a session model, e.g. `{"claude-fable-5-1":{"model":"claude-opus-5-5","effort":"high"}}`. Empty keeps every summary on the session model. |
+| Summary model overrides | JSON object naming the model that writes compaction and branch summaries for a session model, e.g. `{"claude-fable-*":{"model":"claude-opus-5-6","effort":"high"}}`. Empty keeps every summary on the session model. |
 | Claude executable path | Explicit `claude` binary path; empty auto-detects. |
 | Bare tool names | Offer Pi's tools to Claude under their own names (`bash`, `read`) instead of `mcp__custom-tools__bash`. On by default. Applies to sessions whose first Claude turn comes after the change; a running session keeps the names it started with. Tools of other MCP servers and claude.ai connectors keep their `mcp__<server>__` names. |
 | Keep cache warm when idle | Send one small request to a large idle conversation shortly before its prompt cache expires, so the next turn reads the conversation from cache instead of writing it again. On by default. |
@@ -101,7 +101,7 @@ The bridge also reads `claude-bridge.json` (`~/.pi/agent/claude-bridge.json`, an
 | Keep-warm minimum context | Only conversations whose last request carried at least this many tokens. Default `100000`. |
 | Keep-warm requests per idle stretch | Default `1`. |
 
-Pi 0.80.6 and newer expose native `max` thinking. Fable 5.1, Fable 5, Opus 5.5, Opus 4.8, and Opus 5 expose Claude's five native effort levels: `low`, `medium`, `high`, `xhigh`, and `max`. Generic Pi aliases such as `off` and `minimal` are excluded for these models. **Force Claude effort** and **Model effort overrides** remain available when one bridge model needs a different fixed effort. For example, to force only Opus 4.8 to `max`:
+Pi 0.80.6 and newer expose native `max` thinking. Fable 5.1, Fable 5.2, Fable 5, Opus 5.6, Opus 5.5, Opus 4.8, Opus 5, Sonnet 5.6, Sonnet 5.5, and Haiku 5.5 expose Claude's five native effort levels: `low`, `medium`, `high`, `xhigh`, and `max`. Generic Pi aliases such as `off` and `minimal` are excluded for these models. **Force Claude effort** and **Model effort overrides** remain available when one bridge model needs a different fixed effort. For example, to force only Opus 4.8 to `max`:
 
 ```json
 {"claude-opus-4-8":"max"}
@@ -111,7 +111,7 @@ Keys may be bare model IDs (`claude-opus-4-8`), canonical `pi-claude/<id>`, lega
 
 **Compaction summaries read the conversation's cache while it is warm.** When Pi compacts between turns within 55 minutes of the conversation's last request, the summary is written by the session's own model from the conversation's prompt cache, not as a separate uncached request; Pi's summary instructions and format are unchanged. A session model with a summary model override, a split-turn or overflow compaction, a compaction during a running tool loop, a colder cache, or any failure of that request uses the separate summary request described next.
 
-**Summary model overrides** hand a session model's separate summary requests to a faster model. Such a summary is written from scratch (the request is uncached), so its time is the time to write it: on 1M-token sessions Opus 5.5 writes the same summary about a third faster than Fable 5.1, and the summary stays off Fable's allowance. The substitute is routed under its own account key, so the session keeps its account and prompt cache. The session model writes the summary instead when the substitute has no eligible account, would run on the session's own account, or fails before any output, so a summary is never lost to the substitution. Keys take the same forms as effort overrides (no `*`); a value is a model ID or `{"model": "…", "effort": "…"}`, and without `effort` the session's thinking level applies.
+**Summary model overrides** hand a session model's separate summary requests to a faster model. Such a summary is written from scratch (the request is uncached), so its time is the time to write it: on 1M-token sessions Opus 5.5 wrote the same summary about a third faster than Fable 5.1, and the summary stays off Fable's allowance. The substitute is routed under its own account key, so the session keeps its account and prompt cache. The session model writes the summary instead when the substitute has no eligible account, would run on the session's own account, or fails before any output, so a summary is never lost to the substitution. Keys take the same forms as effort overrides (no `*`); a value is a model ID or `{"model": "…", "effort": "…"}`, and without `effort` the session's thinking level applies.
 
 **Keep cache warm when idle** sends at most one warm-up per idle stretch: after the configured silence, when the conversation's last request carried at least the minimum context, no request of it is running, and its account can still be used for its model. The warm-up resumes the conversation's Claude session with the last turn's exact settings without saving anything to it, asks only for an acknowledgement, and denies every tool, so it reads the conversation from cache and extends the cache by another hour. Nothing is sent once the process exits (for example when the host unloads an idle session). In `claude-bridge.json` the settings are `provider.keepWarm` = `{"enabled": true, "afterMinutes": 53, "minContextTokens": 100000, "maxWarms": 1}`. Each warm-up's usage is written to the diagnostics log as `cache_keep_warm`.
 
@@ -192,7 +192,7 @@ Bridge settings come only from the authoritative `<PI_CODING_AGENT_DIR>/claude-b
 
 ### Fable caveat
 
-The bridge registers `pi-claude/claude-fable-5-1`, `pi-claude/claude-fable-5`, and the other curated Claude models even when Pi's Anthropic registry has not shipped those entries yet. The bridge never passes Claude Code a `fallbackModel` and an account route never substitutes a model: a Fable turn runs on Fable or fails with the reset time, so Fable's allowance is never silently traded for Opus. If Claude Code reroutes a turn on its own, the bridge labels the model that actually answered and warns. Fable 5.1 requires Claude Code or Claude Agent SDK 2.1.255/0.3.255 or newer, and Opus 5.5 requires 2.1.280/0.3.280 or newer (older CLIs log `unrecognized_model` and cap the assumed context at 200k); set `ANTHROPIC_DEFAULT_FABLE_MODEL` when routing provider-specific model IDs through Bedrock, Vertex, or Foundry.
+The bridge registers `pi-claude/claude-fable-5-1`, `pi-claude/claude-fable-5`, and the other curated Claude models even when Pi's Anthropic registry has not shipped those entries yet. The bridge never passes Claude Code a `fallbackModel` and an account route never substitutes a model: a Fable turn runs on Fable or fails with the reset time, so Fable's allowance is never silently traded for Opus. If Claude Code reroutes a turn on its own, the bridge labels the model that actually answered and warns. Fable 5.1 requires Claude Code or Claude Agent SDK 2.1.255/0.3.255 or newer, Opus 5.5 requires 2.1.280/0.3.280 or newer, and Opus 5.6 and Sonnet 5.6 require 2.1.354/0.3.354 or newer (older CLIs log `unrecognized_model` and cap the assumed context at 200k); set `ANTHROPIC_DEFAULT_FABLE_MODEL` when routing provider-specific model IDs through Bedrock, Vertex, or Foundry.
 
 ## Connector inventory
 

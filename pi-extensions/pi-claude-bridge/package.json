@@ -123,7 +123,7 @@
         {
           "key": "summaryModelOverrides",
           "label": "Summary model overrides",
-          "description": "Optional JSON object naming the model that writes compaction and branch summaries for a session model, e.g. {\"claude-fable-*\":{\"model\":\"claude-opus-5-5\",\"effort\":\"high\"}}. A key ending in * covers every model id starting with the rest, including later versions; an exact key wins. Falls back to the session model when the substitute has no account of its own or fails before any output.",
+          "description": "Optional JSON object naming the model that writes compaction and branch summaries for a session model, e.g. {\"claude-fable-*\":{\"model\":\"claude-opus-5-6\",\"effort\":\"high\"}}. A key ending in * covers every model id starting with the rest, including later versions; an exact key wins. Falls back to the session model when the substitute has no account of its own or fails before any output.",
           "type": "string",
           "default": "{}",
           "category": "Claude Code",
@@ -214,8 +214,8 @@
     }
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.351",
-    "@anthropic-ai/sdk": "^1.22.0",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.354",
+    "@anthropic-ai/sdk": "^1.24.0",
     "cc-session-io": "^0.4.1",
     "change-case": "^5.4.4"
   },
@@ -224,12 +224,12 @@
     "@earendil-works/pi-coding-agent": ">=0.81.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.10.0",
-    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.11.0",
+    "@earendil-works/pi-coding-agent": "^1.11.0",
     "@types/node": "^24.19.5",
     "esbuild": "^0.28.0",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "scripts": {
     "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent && esbuild src/connector-inventory.ts --bundle --platform=node --format=esm --target=node22 --outfile=bundle/connector-inventory.js",
