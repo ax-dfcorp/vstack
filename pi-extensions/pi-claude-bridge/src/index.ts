@@ -35,6 +35,7 @@ import { loadConfig, normalizeEffortLevel, recordProjectTrust, registerExternalC
 import { hasClaudeCredentials } from "./auth-presence.js";
 import { NATIVE_PROVIDER_UNSUPPORTED_MESSAGE, buildNativeProvider, supportsNativeProvider } from "./native-provider.js";
 import { extractAgentsAppend, nativeInstructionSettings } from "./agents-md.js";
+import { showNarrationEnabled } from "./narration.js";
 import { findSnapshotReuse, snapshotReuseEnabled } from "./snapshot-reuse.js";
 import { getProjectDir } from "cc-session-io";
 import { buildPromptContextAppend } from "./prompt-context.js";
@@ -78,7 +79,7 @@ import { cancelScheduledSessionPersistence, confirmAppendUpdate, piContextLength
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_AUTO_RESUME_EVENT, RATE_LIMIT_TOKEN, attachAttemptFailure, attachedAttemptFailure, formatAllowedRateLimitWarning, formatAutoResumeAccountFailureMessage, formatAutoResumeRateLimitMessage, formatResetTimestamp, isUsageLimitMessage, modelFamilyFromLimitMessage, uniqueNonEmptyLines } from "./rate-limit.js";
 import { mapToolArgs } from "./tool-mapping.js";
-import { ensureTurnStarted, finalizeCurrentStream, finalizeToolUseTurnFromMcpInvocation, noteChildExecutedToolResults, noteModelSubstitution, processAssistantMessage, processStreamEvent, scheduleToolUseTurnEnd } from "./assistant-stream.js";
+import { ensureTurnStarted, finalizeCurrentStream, finalizeToolUseTurnFromMcpInvocation, noteChildExecutedToolResults, noteModelSubstitution, processAssistantMessage, processStreamEvent, releaseHeldThinking, scheduleToolUseTurnEnd } from "./assistant-stream.js";
 import {
 	accountSessionScope,
 	classifyClaudeFailure,
@@ -913,6 +914,7 @@ async function consumeQuery(
 					if (account) break;
 					if (usageLimit) {
 						ctx().handledTerminalError = true;
+						releaseHeldThinking(ctx());
 						ctx().turnOutput.stopReason = "error";
 						ctx().turnOutput.errorMessage = errors;
 						ctx().currentPiStream?.push({ type: "error", reason: "error", error: ctx().turnOutput });
@@ -1922,6 +1924,7 @@ function streamWithContext(model: Model<any>, context: Context, options?: Simple
 
 	const bridgeConfig = loadConfig(cwd);
 	const providerSettings = bridgeConfig.provider ?? {};
+	ctx().showNarration = showNarrationEnabled(providerSettings.showNarration);
 	// The names Pi's tools are offered under, fixed for the Pi session (tool-names.ts).
 	const toolNaming: ToolNaming = sessionToolNamingFor(sessionToolNaming, providerSettings.bareToolNames);
 	if (sessionToolNaming === undefined) {
@@ -2201,6 +2204,7 @@ function streamWithContext(model: Model<any>, context: Context, options?: Simple
 					return;
 				}
 				abortCtx.handledTerminalError = true;
+				releaseHeldThinking(abortCtx);
 				emitRateLimitEvent({
 					idleMs,
 					model: queryModel.id,
@@ -2298,6 +2302,7 @@ function streamWithContext(model: Model<any>, context: Context, options?: Simple
 
 	const surfaceFailure = (failure: ClaudeAttemptFailure, aborted = false): void => {
 		attemptBuffer?.commit();
+		releaseHeldThinking(abortCtx);
 		let surfacedMessage = failure.message;
 		const info = failure.rateLimitInfo;
 		const resetAt = info ? rateLimitResetFromInfo(info) : undefined;

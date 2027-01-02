@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Claude's notes between tool calls are shown as text
+
+A note for the user that the API returns as a `thinking` block (any note longer than a sentence or two) was handed to Pi as thinking and folded away. The bridge now reads the label in the block's signature and hands a `narration` block to Pi as a text block; reasoning stays thinking, and a block whose label is missing or unknown is treated as before. Thinking events are held until the block ends, so reasoning appears per block instead of word by word. A session rebuild restores the original signed thinking block. `provider.showNarration` (default on) and `CLAUDE_BRIDGE_SHOW_NARRATION=0|1` switch it. Tests: `tests/unit-narration.mjs`.
+
 ### The bridge no longer loads a second Pi into every process
 
 Pi loads `bundle/index.js` through Node's own import, so the bundle's static `import "@earendil-works/pi-coding-agent"` resolved to this package's `node_modules`: every Pi process held a second full Pi (286 files of pi-coding-agent plus its TUI, MCP and agent packages, about 65 MB and 0.17 s at start), only for `convertToLlm` and `serializeConversation`. The package's entry is now `extensions/index.ts`. Pi maps a TypeScript extension's imports to its own running modules, so the entry hands those two functions to the bundle (`setHostPi`, `src/host-pi.ts`), and the compaction digest is computed by the same Pi that writes the summary request. A host that loads `bundle/index.js` directly needs no change: without a hand-over the bundle loads the package's own copy the first time a compaction needs it. `exports` is unchanged. A Pi that was already running when the package was updated keeps its loaded bundle through `/reload`, and the entry accepts that one. Tests: `tests/unit-host-pi.mjs` (also fails when the built bundle imports pi-coding-agent statically), `tests/unit-cached-summary.mjs`.

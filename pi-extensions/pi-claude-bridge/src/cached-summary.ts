@@ -37,6 +37,7 @@ import type { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { createHash } from "crypto";
 import { debug } from "./debug.js";
 import { hostPi } from "./host-pi.js";
+import { narrationSignatureOf } from "./narration.js";
 
 /** A summary takes the cached path only if the conversation's last request started this recently (the cache lives 60 minutes from it). */
 export const CACHED_SUMMARY_MAX_IDLE_MS = 55 * 60 * 1000;
@@ -120,7 +121,8 @@ export function describeBoundaryMessage(message: unknown): string | undefined {
 	const msg = message as { role?: string; content?: unknown; toolName?: string; summary?: string } | undefined;
 	if (!msg) return undefined;
 	if (msg.role === "assistant") {
-		const text = snippet(textOf(msg.content));
+		// A note shown as text is a thinking block in the transcript the model reads, not its reply.
+		const text = snippet(textOf(Array.isArray(msg.content) ? msg.content.filter((block) => !narrationSignatureOf(block)) : msg.content));
 		if (text) return `your reply that begins "${text}"`;
 		const calls = Array.isArray(msg.content) ? msg.content.filter((block: any) => block?.type === "toolCall").map((block: any) => `\`${block.name}\``) : [];
 		return calls.length > 0 ? `your call to ${calls.join(", ")}` : undefined;

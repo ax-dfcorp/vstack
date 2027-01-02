@@ -6,6 +6,7 @@ import { connectorResultByteSize, recordConnectorCallResult } from "./connector-
 import { childResolvedOutcome, isPiToolCall, recordChildResolvedResult } from "./child-resolved.js";
 import { isChildExecutedTool } from "./connectors.js";
 import { debug, diagDump } from "./debug.js";
+import { narrationSignatureOf, narrationTextBlock } from "./narration.js";
 import { ctx, type QueryContext } from "./query-state.js";
 import { mapToolArgs, mapToolName } from "./tool-mapping.js";
 
@@ -80,10 +81,47 @@ export function finalizeCurrentStream(stopReason?: string, c: QueryContext = ctx
 	settleTurnModel(c);
 	debug(`provider: finalizeCurrentStream called, stopReason=${stopReason}, turnOutput=${JSON.stringify({stopReason: c.turnOutput.stopReason, error: c.turnOutput.errorMessage})}`);
 	if (!c.turnStarted) ensureTurnStarted(c);
+	releaseHeldThinking(c);
 	const reason = stopReason === "length" ? "length" : "stop";
 	c.currentPiStream.push({ type: "done", reason, message: c.turnOutput });
 	c.currentPiStream.end();
 	c.currentPiStream = null;
+}
+
+// --- Thinking blocks: reasoning, or a note for the user ---
+//
+// Which of the two a block is stands in its signature, the block's last delta
+// (narration.ts). With notes shown, nothing about a thinking block is pushed
+// before the block ends, so a note never appears as thinking first. A held
+// block is already in the turn's content; `index` marks it as still open.
+
+/** Push a finished thinking block to Pi: a note as text, reasoning as thinking. */
+function pushThinkingBlock(c: QueryContext, index: number): void {
+	const note = c.showNarration ? narrationTextBlock(c.turnBlocks[index]) : undefined;
+	if (note) {
+		c.turnBlocks[index] = note;
+		c.currentPiStream?.push({ type: "text_start", contentIndex: index, partial: c.turnOutput! });
+		c.currentPiStream?.push({ type: "text_delta", contentIndex: index, delta: note.text, partial: c.turnOutput! });
+		c.currentPiStream?.push({ type: "text_end", contentIndex: index, content: note.text, partial: c.turnOutput! });
+		return;
+	}
+	const { thinking } = c.turnBlocks[index];
+	c.currentPiStream?.push({ type: "thinking_start", contentIndex: index, partial: c.turnOutput! });
+	if (thinking) c.currentPiStream?.push({ type: "thinking_delta", contentIndex: index, delta: thinking, partial: c.turnOutput! });
+	c.currentPiStream?.push({ type: "thinking_end", contentIndex: index, content: thinking, partial: c.turnOutput! });
+}
+
+/** Push a thinking block the stream never closed. Every path that ends a Pi
+ *  stream (done, error, abort, forced tool-use end) calls this first; what was
+ *  received is in the final message either way, and the host must have seen it.
+ *  Not for an attempt that is discarded and replayed on another account. */
+export function releaseHeldThinking(c: QueryContext): void {
+	if (!c.showNarration || !c.currentPiStream || !c.turnOutput) return;
+	c.turnBlocks.forEach((block: any, index: number) => {
+		if (block.type !== "thinking" || !("index" in block)) return;
+		delete block.index;
+		pushThinkingBlock(c, index);
+	});
 }
 
 // --- Tool-use turn end: deferred to the stream's terminal events ---
@@ -198,6 +236,7 @@ export function endToolUseTurn(c: QueryContext): void {
 	if (!c.currentPiStream || !c.turnOutput) return;
 	settleTurnModel(c);
 	cancelScheduledToolUseEnd(c);
+	releaseHeldThinking(c);
 	settleOpenToolBlocks(c);
 	for (const block of c.turnBlocks) {
 		if (block?.type === "toolCall") c.markToolCallDeliveredToPi(block.id);
@@ -394,6 +433,7 @@ export function finalizeToolUseTurnFromMcpInvocation(
 	mappedArgs: Record<string, unknown>,
 ): void {
 	if (!queryCtx.currentPiStream || !queryCtx.turnOutput) return;
+	releaseHeldThinking(queryCtx);
 	let idx = queryCtx.turnBlocks.findIndex((b: any) => b.type === "toolCall" && b.id === toolCallId);
 	if (idx >= 0) {
 		const block = queryCtx.turnBlocks[idx] as any;
@@ -483,7 +523,7 @@ export function processStreamEvent(
 			c.currentPiStream!.push({ type: "text_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
 		} else if (event.content_block?.type === "thinking") {
 			c.turnBlocks.push({ type: "thinking", thinking: "", thinkingSignature: "", index: event.index });
-			c.currentPiStream!.push({ type: "thinking_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
+			if (!c.showNarration) c.currentPiStream!.push({ type: "thinking_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
 		} else if (event.content_block?.type === "tool_use") {
 			c.turnSawToolCall = true;
 			const mappedName = mapToolName(event.content_block.name, customToolNameToPi);
@@ -524,7 +564,7 @@ export function processStreamEvent(
 			c.currentPiStream!.push({ type: "text_delta", contentIndex: index, delta: event.delta.text, partial: c.turnOutput });
 		} else if (event.delta?.type === "thinking_delta" && block.type === "thinking") {
 			block.thinking += event.delta.thinking;
-			c.currentPiStream!.push({ type: "thinking_delta", contentIndex: index, delta: event.delta.thinking, partial: c.turnOutput });
+			if (!c.showNarration) c.currentPiStream!.push({ type: "thinking_delta", contentIndex: index, delta: event.delta.thinking, partial: c.turnOutput });
 		} else if (event.delta?.type === "input_json_delta" && block.type === "toolCall") {
 			block.partialJson += event.delta.partial_json;
 			block.arguments = parsePartialJson(block.partialJson, block.arguments);
@@ -555,7 +595,8 @@ export function processStreamEvent(
 		if (block.type === "text") {
 			c.currentPiStream!.push({ type: "text_end", contentIndex: index, content: block.text, partial: c.turnOutput });
 		} else if (block.type === "thinking") {
-			c.currentPiStream!.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c.turnOutput });
+			if (c.showNarration) pushThinkingBlock(c, index);
+			else c.currentPiStream!.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c.turnOutput });
 		} else if (block.type === "toolCall") {
 			c.turnSawToolCall = true;
 			block.arguments = mapToolArgs(
@@ -769,8 +810,12 @@ export function processAssistantMessage(message: SDKMessage, model: Model<any>, 
 	// an id-keyed guard alone still rendered it twice. A model legitimately
 	// producing two byte-identical full blocks in one turn is vanishingly rare;
 	// rendering such a duplicate once is the better failure mode.
+	// A note arrives as thinking and is rendered as text, so a thinking block is
+	// looked up among the notes too.
 	const alreadyRendered = (type: string, content: string): boolean =>
-		c.turnBlocks.some((b: any) => b.type === type && (type === "text" ? b.text : b.thinking) === content);
+		c.turnBlocks.some((b: any) => b.type === type
+			? (type === "text" ? b.text : b.thinking) === content
+			: type === "thinking" && narrationSignatureOf(b) !== undefined && b.text === content);
 	for (const block of assistantMsg.content) {
 		if (block.type === "text" && block.text) {
 			if (alreadyRendered("text", block.text)) continue;
@@ -784,10 +829,7 @@ export function processAssistantMessage(message: SDKMessage, model: Model<any>, 
 			if (alreadyRendered("thinking", block.thinking ?? "")) continue;
 			ensureTurnStarted();
 			c.turnBlocks.push({ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.signature ?? "" });
-			const idx = c.turnBlocks.length - 1;
-			c.currentPiStream?.push({ type: "thinking_start", contentIndex: idx, partial: c.turnOutput });
-			if (block.thinking) c.currentPiStream?.push({ type: "thinking_delta", contentIndex: idx, delta: block.thinking, partial: c.turnOutput });
-			c.currentPiStream?.push({ type: "thinking_end", contentIndex: idx, content: block.thinking ?? "", partial: c.turnOutput });
+			pushThinkingBlock(c, c.turnBlocks.length - 1);
 		} else if (block.type === "tool_use") {
 			if (isChildExecutedTool(block.name)) {
 				// Same as the streamed path: the child owns this call, so it never

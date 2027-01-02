@@ -79,6 +79,12 @@ export interface Config {
 		 * CLAUDE_BRIDGE_SNAPSHOT_REUSE=0|1 wins.
 		 */
 		snapshotReuse?: boolean;
+		/**
+		 * Show the notes Claude writes for the user between tool calls as text
+		 * when the API returns them as thinking blocks (narration.ts). Default
+		 * on; CLAUDE_BRIDGE_SHOW_NARRATION=0|1 wins.
+		 */
+		showNarration?: boolean;
 		/** Force this Claude Code effort level for every bridge request. */
 		forceEffort?: BridgeEffortLevel;
 		/** Per-model Claude Code effort overrides keyed by model id (e.g. claude-opus-4-8). */
@@ -459,6 +465,8 @@ function managerToConfig(raw: SettingsRecord): Partial<Config> {
 	if (fastMode !== undefined) provider.fastMode = fastMode;
 	const snapshotReuse = boolFrom(raw, "snapshotReuse");
 	if (snapshotReuse !== undefined) provider.snapshotReuse = snapshotReuse;
+	const showNarration = boolFrom(raw, "showNarration");
+	if (showNarration !== undefined) provider.showNarration = showNarration;
 	if (hasOwn(raw, "forceEffort")) {
 		provider.forceEffort = normalizeEffortLevel(raw.forceEffort);
 	}
@@ -582,6 +590,7 @@ const PROVIDER_KEYS = new Set([
 	"forceEffort",
 	"modelEffortOverrides",
 	"pathToClaudeCodeExecutable",
+	"showNarration",
 	"sideQuestionModel",
 	"snapshotReuse",
 	"strictMcpConfig",

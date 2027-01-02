@@ -341,6 +341,9 @@ export class QueryContext {
 	/** The names this query offers Pi's tools under (tool-names.ts); a tool_use
 	 *  reaches Pi only under exactly that spelling (child-resolved.ts). */
 	toolNaming: ToolNaming = "prefixed";
+	/** Notes Claude wrote for the user reach Pi as text instead of thinking
+	 *  (narration.ts). Set per query from the config. */
+	showNarration = false;
 	/** Set while the child refetches its tool list after a live registration;
 	 *  tool results are released to the child only after it settles. */
 	toolListReady: Promise<void> | null = null;

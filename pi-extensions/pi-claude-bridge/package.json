@@ -139,6 +139,15 @@
           "apply": "live"
         },
         {
+          "key": "showNarration",
+          "label": "Show Claude's progress notes",
+          "description": "Show the notes Claude writes for you between tool calls as normal text. The API returns the longer ones as thinking blocks, which hosts fold away. Reasoning stays thinking.",
+          "type": "boolean",
+          "default": true,
+          "category": "Claude Code",
+          "apply": "live"
+        },
+        {
           "key": "keepWarm.enabled",
           "label": "Keep cache warm when idle",
           "description": "Send one small request to a large idle conversation shortly before its prompt cache expires, so the next turn reads the conversation from cache instead of writing it again.",

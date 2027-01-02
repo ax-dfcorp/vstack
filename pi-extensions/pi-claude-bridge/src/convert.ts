@@ -5,6 +5,7 @@ import type { Message as PiMessage } from "@earendil-works/pi-ai";
 import type { ContentBlock, Message as SessionMessage } from "cc-session-io";
 import { pascalCase } from "change-case";
 import { isChildExecutedTool } from "./connectors.js";
+import { narrationSignatureOf } from "./narration.js";
 
 export const PROVIDER_ID = "pi-claude";
 export const LEGACY_PROVIDER_ID = "claude-bridge";
@@ -198,12 +199,15 @@ export function convertPiMessages(
 			const blocks = [];
 			const provenance = assistantProvenancePrefix(msg);
 			if (provenance) blocks.push({ type: "text", text: provenance });
+			const isAnthropicProvider = isClaudeProvider(msg.provider) || msg.api === "anthropic";
 			for (const block of content) {
 				if (block.type === "text" && block.text) {
-					blocks.push({ type: "text", text: block.text });
+					// A note shown to the user as text was a signed thinking block
+					// (narration.ts); Claude gets that exact block back.
+					const note = isAnthropicProvider ? narrationSignatureOf(block) : undefined;
+					blocks.push(note ? { type: "thinking", thinking: block.text, signature: note } : { type: "text", text: block.text });
 				} else if (block.type === "thinking") {
 					const sig = block.thinkingSignature;
-					const isAnthropicProvider = isClaudeProvider(msg.provider) || msg.api === "anthropic";
 					if (isAnthropicProvider && sig) {
 						blocks.push({ type: "thinking", thinking: block.thinking ?? "", signature: sig });
 					}

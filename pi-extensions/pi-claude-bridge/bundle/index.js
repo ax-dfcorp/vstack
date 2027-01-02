@@ -35773,6 +35773,8 @@ function managerToConfig(raw) {
   if (fastMode !== void 0) provider.fastMode = fastMode;
   const snapshotReuse = boolFrom(raw, "snapshotReuse");
   if (snapshotReuse !== void 0) provider.snapshotReuse = snapshotReuse;
+  const showNarration = boolFrom(raw, "showNarration");
+  if (showNarration !== void 0) provider.showNarration = showNarration;
   if (hasOwn(raw, "forceEffort")) {
     provider.forceEffort = normalizeEffortLevel(raw.forceEffort);
   }
@@ -35875,6 +35877,7 @@ var PROVIDER_KEYS = /* @__PURE__ */ new Set([
   "forceEffort",
   "modelEffortOverrides",
   "pathToClaudeCodeExecutable",
+  "showNarration",
   "sideQuestionModel",
   "snapshotReuse",
   "strictMcpConfig",
@@ -36379,6 +36382,61 @@ function connectorDeclarationsDisabled(env = process.env) {
   return v5 === "off" || v5 === "0" || v5 === "false" || v5 === "no";
 }
 
+// src/narration.ts
+var NARRATION_LABEL = "narration";
+var HEADER_BASE64_CHARS = 1024;
+function readVarint(bytes, at2) {
+  let value = 0;
+  let scale = 1;
+  for (let i = at2; i < bytes.length && i < at2 + 7; i++) {
+    value += (bytes[i] & 127) * scale;
+    if (bytes[i] < 128) return { value, next: i + 1 };
+    scale *= 128;
+  }
+  return void 0;
+}
+function readBytesField(bytes, wanted) {
+  let at2 = 0;
+  while (at2 < bytes.length) {
+    const tag = readVarint(bytes, at2);
+    if (!tag) return void 0;
+    const field = Math.floor(tag.value / 8);
+    const wireType = tag.value % 8;
+    const number4 = wireType === 0 || wireType === 2 ? readVarint(bytes, tag.next) : void 0;
+    if (!number4) return void 0;
+    if (wireType === 0) {
+      at2 = number4.next;
+      continue;
+    }
+    const end = number4.next + number4.value;
+    if (field === wanted) return bytes.subarray(number4.next, end);
+    at2 = end;
+  }
+  return void 0;
+}
+function thinkingBlockLabel(signature) {
+  if (typeof signature !== "string" || !signature) return void 0;
+  const envelope = readBytesField(Buffer.from(signature.slice(0, HEADER_BASE64_CHARS), "base64"), 2);
+  const header = envelope && readBytesField(envelope, 1);
+  const label = header && readBytesField(header, 8);
+  return label ? Buffer.from(label).toString("latin1") : void 0;
+}
+function narrationTextBlock(block) {
+  const { thinking, thinkingSignature } = block;
+  if (!thinking?.trim() || !thinkingSignature || thinkingBlockLabel(thinkingSignature) !== NARRATION_LABEL) return void 0;
+  return { type: "text", text: thinking, narrationSignature: thinkingSignature };
+}
+function narrationSignatureOf(block) {
+  const signature = block?.narrationSignature;
+  return typeof signature === "string" && signature ? signature : void 0;
+}
+function showNarrationEnabled(setting, env = process.env) {
+  const flag = env.CLAUDE_BRIDGE_SHOW_NARRATION?.trim();
+  if (flag === "1") return true;
+  if (flag === "0") return false;
+  return setting !== false;
+}
+
 // src/convert.ts
 var PROVIDER_ID = "pi-claude";
 var LEGACY_PROVIDER_ID = "claude-bridge";
@@ -36527,12 +36585,13 @@ function convertPiMessages(messages, customToolNameToSdk) {
       const blocks = [];
       const provenance = assistantProvenancePrefix(msg);
       if (provenance) blocks.push({ type: "text", text: provenance });
+      const isAnthropicProvider = isClaudeProvider(msg.provider) || msg.api === "anthropic";
       for (const block of content) {
         if (block.type === "text" && block.text) {
-          blocks.push({ type: "text", text: block.text });
+          const note = isAnthropicProvider ? narrationSignatureOf(block) : void 0;
+          blocks.push(note ? { type: "thinking", thinking: block.text, signature: note } : { type: "text", text: block.text });
         } else if (block.type === "thinking") {
           const sig = block.thinkingSignature;
-          const isAnthropicProvider = isClaudeProvider(msg.provider) || msg.api === "anthropic";
           if (isAnthropicProvider && sig) {
             blocks.push({ type: "thinking", thinking: block.thinking ?? "", signature: sig });
           }
@@ -37156,6 +37215,9 @@ var QueryContext = class {
   /** The names this query offers Pi's tools under (tool-names.ts); a tool_use
    *  reaches Pi only under exactly that spelling (child-resolved.ts). */
   toolNaming = "prefixed";
+  /** Notes Claude wrote for the user reach Pi as text instead of thinking
+   *  (narration.ts). Set per query from the config. */
+  showNarration = false;
   /** Set while the child refetches its tool list after a live registration;
    *  tool results are released to the child only after it settles. */
   toolListReady = null;
@@ -60973,7 +61035,7 @@ function describeBoundaryMessage(message) {
   const msg = message;
   if (!msg) return void 0;
   if (msg.role === "assistant") {
-    const text2 = snippet(textOf(msg.content));
+    const text2 = snippet(textOf(Array.isArray(msg.content) ? msg.content.filter((block) => !narrationSignatureOf(block)) : msg.content));
     if (text2) return `your reply that begins "${text2}"`;
     const calls = Array.isArray(msg.content) ? msg.content.filter((block) => block?.type === "toolCall").map((block) => `\`${block.name}\``) : [];
     return calls.length > 0 ? `your call to ${calls.join(", ")}` : void 0;
@@ -61436,10 +61498,33 @@ function finalizeCurrentStream(stopReason, c3 = ctx()) {
   settleTurnModel(c3);
   debug(`provider: finalizeCurrentStream called, stopReason=${stopReason}, turnOutput=${JSON.stringify({ stopReason: c3.turnOutput.stopReason, error: c3.turnOutput.errorMessage })}`);
   if (!c3.turnStarted) ensureTurnStarted(c3);
+  releaseHeldThinking(c3);
   const reason = stopReason === "length" ? "length" : "stop";
   c3.currentPiStream.push({ type: "done", reason, message: c3.turnOutput });
   c3.currentPiStream.end();
   c3.currentPiStream = null;
+}
+function pushThinkingBlock(c3, index) {
+  const note = c3.showNarration ? narrationTextBlock(c3.turnBlocks[index]) : void 0;
+  if (note) {
+    c3.turnBlocks[index] = note;
+    c3.currentPiStream?.push({ type: "text_start", contentIndex: index, partial: c3.turnOutput });
+    c3.currentPiStream?.push({ type: "text_delta", contentIndex: index, delta: note.text, partial: c3.turnOutput });
+    c3.currentPiStream?.push({ type: "text_end", contentIndex: index, content: note.text, partial: c3.turnOutput });
+    return;
+  }
+  const { thinking } = c3.turnBlocks[index];
+  c3.currentPiStream?.push({ type: "thinking_start", contentIndex: index, partial: c3.turnOutput });
+  if (thinking) c3.currentPiStream?.push({ type: "thinking_delta", contentIndex: index, delta: thinking, partial: c3.turnOutput });
+  c3.currentPiStream?.push({ type: "thinking_end", contentIndex: index, content: thinking, partial: c3.turnOutput });
+}
+function releaseHeldThinking(c3) {
+  if (!c3.showNarration || !c3.currentPiStream || !c3.turnOutput) return;
+  c3.turnBlocks.forEach((block, index) => {
+    if (block.type !== "thinking" || !("index" in block)) return;
+    delete block.index;
+    pushThinkingBlock(c3, index);
+  });
 }
 var TOOL_USE_END_GRACE_MS = 1500;
 var TOOL_USE_INCOMPLETE_BLOCK_MAX_WAITS = 60;
@@ -61495,6 +61580,7 @@ function endToolUseTurn(c3) {
   if (!c3.currentPiStream || !c3.turnOutput) return;
   settleTurnModel(c3);
   cancelScheduledToolUseEnd(c3);
+  releaseHeldThinking(c3);
   settleOpenToolBlocks(c3);
   for (const block of c3.turnBlocks) {
     if (block?.type === "toolCall") c3.markToolCallDeliveredToPi(block.id);
@@ -61611,6 +61697,7 @@ function noteModelSubstitution(requested, reported, source) {
 }
 function finalizeToolUseTurnFromMcpInvocation(queryCtx, toolCallId, toolName, mappedArgs) {
   if (!queryCtx.currentPiStream || !queryCtx.turnOutput) return;
+  releaseHeldThinking(queryCtx);
   let idx = queryCtx.turnBlocks.findIndex((b) => b.type === "toolCall" && b.id === toolCallId);
   if (idx >= 0) {
     const block = queryCtx.turnBlocks[idx];
@@ -61669,7 +61756,7 @@ function processStreamEvent(message, customToolNameToPi, model) {
       c3.currentPiStream.push({ type: "text_start", contentIndex: c3.turnBlocks.length - 1, partial: c3.turnOutput });
     } else if (event.content_block?.type === "thinking") {
       c3.turnBlocks.push({ type: "thinking", thinking: "", thinkingSignature: "", index: event.index });
-      c3.currentPiStream.push({ type: "thinking_start", contentIndex: c3.turnBlocks.length - 1, partial: c3.turnOutput });
+      if (!c3.showNarration) c3.currentPiStream.push({ type: "thinking_start", contentIndex: c3.turnBlocks.length - 1, partial: c3.turnOutput });
     } else if (event.content_block?.type === "tool_use") {
       c3.turnSawToolCall = true;
       const mappedName = mapToolName(event.content_block.name, customToolNameToPi);
@@ -61705,7 +61792,7 @@ function processStreamEvent(message, customToolNameToPi, model) {
       c3.currentPiStream.push({ type: "text_delta", contentIndex: index, delta: event.delta.text, partial: c3.turnOutput });
     } else if (event.delta?.type === "thinking_delta" && block.type === "thinking") {
       block.thinking += event.delta.thinking;
-      c3.currentPiStream.push({ type: "thinking_delta", contentIndex: index, delta: event.delta.thinking, partial: c3.turnOutput });
+      if (!c3.showNarration) c3.currentPiStream.push({ type: "thinking_delta", contentIndex: index, delta: event.delta.thinking, partial: c3.turnOutput });
     } else if (event.delta?.type === "input_json_delta" && block.type === "toolCall") {
       block.partialJson += event.delta.partial_json;
       block.arguments = parsePartialJson(block.partialJson, block.arguments);
@@ -61733,7 +61820,8 @@ function processStreamEvent(message, customToolNameToPi, model) {
     if (block.type === "text") {
       c3.currentPiStream.push({ type: "text_end", contentIndex: index, content: block.text, partial: c3.turnOutput });
     } else if (block.type === "thinking") {
-      c3.currentPiStream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c3.turnOutput });
+      if (c3.showNarration) pushThinkingBlock(c3, index);
+      else c3.currentPiStream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: c3.turnOutput });
     } else if (block.type === "toolCall") {
       c3.turnSawToolCall = true;
       block.arguments = mapToolArgs(
@@ -61859,7 +61947,7 @@ function processAssistantMessage(message, model, customToolNameToPi) {
   }
   c3.beginChildMessage(assistantMsg.id);
   debug(`processAssistantMessage fallback: ${assistantMsg.content.length} blocks, types=${assistantMsg.content.map((b) => b.type).join(",")}${sameMessage ? " (same message re-yield)" : ""}`);
-  const alreadyRendered = (type, content) => c3.turnBlocks.some((b) => b.type === type && (type === "text" ? b.text : b.thinking) === content);
+  const alreadyRendered = (type, content) => c3.turnBlocks.some((b) => b.type === type ? (type === "text" ? b.text : b.thinking) === content : type === "thinking" && narrationSignatureOf(b) !== void 0 && b.text === content);
   for (const block of assistantMsg.content) {
     if (block.type === "text" && block.text) {
       if (alreadyRendered("text", block.text)) continue;
@@ -61873,10 +61961,7 @@ function processAssistantMessage(message, model, customToolNameToPi) {
       if (alreadyRendered("thinking", block.thinking ?? "")) continue;
       ensureTurnStarted();
       c3.turnBlocks.push({ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.signature ?? "" });
-      const idx = c3.turnBlocks.length - 1;
-      c3.currentPiStream?.push({ type: "thinking_start", contentIndex: idx, partial: c3.turnOutput });
-      if (block.thinking) c3.currentPiStream?.push({ type: "thinking_delta", contentIndex: idx, delta: block.thinking, partial: c3.turnOutput });
-      c3.currentPiStream?.push({ type: "thinking_end", contentIndex: idx, content: block.thinking ?? "", partial: c3.turnOutput });
+      pushThinkingBlock(c3, c3.turnBlocks.length - 1);
     } else if (block.type === "tool_use") {
       if (isChildExecutedTool(block.name)) {
         c3.noteChildExecutedToolCall(block.id, block.name);
@@ -62410,6 +62495,7 @@ async function consumeQuery(sdkQuery, customToolNameToPi, model, bridgeConfig, w
           if (account) break;
           if (usageLimit) {
             ctx().handledTerminalError = true;
+            releaseHeldThinking(ctx());
             ctx().turnOutput.stopReason = "error";
             ctx().turnOutput.errorMessage = errors;
             ctx().currentPiStream?.push({ type: "error", reason: "error", error: ctx().turnOutput });
@@ -63175,6 +63261,7 @@ function streamWithContext(model, context, options) {
   if (attemptBuffer) ctx().currentPiStream = attemptBuffer;
   const bridgeConfig = loadConfig(cwd);
   const providerSettings = bridgeConfig.provider ?? {};
+  ctx().showNarration = showNarrationEnabled(providerSettings.showNarration);
   const toolNaming = sessionToolNamingFor(sessionToolNaming, providerSettings.bareToolNames);
   if (sessionToolNaming === void 0) {
     setSessionToolNaming(toolNaming);
@@ -63390,6 +63477,7 @@ function streamWithContext(model, context, options) {
         return;
       }
       abortCtx.handledTerminalError = true;
+      releaseHeldThinking(abortCtx);
       emitRateLimitEvent({
         idleMs,
         model: queryModel.id,
@@ -63476,6 +63564,7 @@ function streamWithContext(model, context, options) {
   };
   const surfaceFailure = (failure2, aborted2 = false) => {
     attemptBuffer?.commit();
+    releaseHeldThinking(abortCtx);
     let surfacedMessage = failure2.message;
     const info = failure2.rateLimitInfo;
     const resetAt = info ? rateLimitResetFromInfo(info) : void 0;
