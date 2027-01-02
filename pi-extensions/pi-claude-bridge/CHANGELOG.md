@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### The bridge no longer loads a second Pi into every process
+
+Pi loads `bundle/index.js` through Node's own import, so the bundle's static `import "@earendil-works/pi-coding-agent"` resolved to this package's `node_modules`: every Pi process held a second full Pi (286 files of pi-coding-agent plus its TUI, MCP and agent packages, about 65 MB and 0.17 s at start), only for `convertToLlm` and `serializeConversation`. The package's entry is now `extensions/index.ts`. Pi maps a TypeScript extension's imports to its own running modules, so the entry hands those two functions to the bundle (`setHostPi`, `src/host-pi.ts`), and the compaction digest is computed by the same Pi that writes the summary request. A host that loads `bundle/index.js` directly needs no change: without a hand-over the bundle loads the package's own copy the first time a compaction needs it. `exports` is unchanged. A Pi that was already running when the package was updated keeps its loaded bundle through `/reload`, and the entry accepts that one. Tests: `tests/unit-host-pi.mjs` (also fails when the built bundle imports pi-coding-agent statically), `tests/unit-cached-summary.mjs`.
+
 ### Agent SDK 0.3.358, verified on pi 1.12.0 and Claude Code 2.1.358
 
 The bundled Agent SDK moves from 0.3.354 to 0.3.358, `@anthropic-ai/sdk` to 1.25.0, `cc-session-io` to 0.4.2 and the pi dev pins to 1.12.0. No bridge source changed. SDK 0.3.355 to 0.3.358 only follow Claude Code 2.1.355 to 2.1.358 and still take the MCP SDK v1 peer, so live tool registration through `createSdkMcpServer().instance.registerTool` is unchanged. `npm audit fix` moved the packages under it within their ranges (MCP SDK 1.30.0 to 1.32.3, zod 4.4.3 to 4.6.7, hono, qs, body-parser and others), which cleared 9 advisories and accounts for most of the bundle diff. Checked 2026-12-26: typecheck clean, unit 703 pass (2 environment skips), `tests/int-smoke.sh` 3/3, `tests/int-cache.sh` PASS (99% hit, 4 reuse / 0 rebuild).

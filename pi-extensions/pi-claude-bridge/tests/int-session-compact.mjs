@@ -56,13 +56,15 @@ start();
 await new Promise((r) => setTimeout(r, 2000));
 
 try {
-	// A few substantive turns so pi has something to compact.
+	// Each turn alone is larger than keepRecentTokens, so /compact keeps the last
+	// turn whole and summarizes the ones before it.
+	const filler = `Ignore this filler: ${"lorem ipsum dolor sit amet ".repeat(40)}`;
 	console.log("Turn 1: seed history...");
-	await promptAndWait("Pick a number between 1 and 100 and remember it. Reply with just the number.");
+	await promptAndWait(`Pick a number between 1 and 100 and remember it. Reply with just the number. ${filler}`);
 	console.log("Turn 2: more history...");
-	await promptAndWait("Now pick a color. Reply with just the color.");
+	await promptAndWait(`Now pick a color. Reply with just the color. ${filler}`);
 	console.log("Turn 3: more history...");
-	await promptAndWait("Now pick a fruit. Reply with just the fruit.");
+	await promptAndWait(`Now pick a fruit. Reply with just the fruit. ${filler}`);
 
 	console.log("Triggering /compact...");
 	await send({ type: "compact" });

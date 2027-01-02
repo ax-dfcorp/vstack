@@ -60905,8 +60905,22 @@ var KeepWarmScheduler = class {
 };
 
 // src/cached-summary.ts
-import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { createHash as createHash3 } from "crypto";
+
+// src/host-pi.ts
+var handedOver;
+var ownCopy;
+function setHostPi(api) {
+  handedOver = api;
+}
+async function hostPi() {
+  return handedOver ?? (ownCopy ??= import("@earendil-works/pi-coding-agent").catch((error62) => {
+    debug("hostPi: no hand-over and no own copy of pi-coding-agent:", error62);
+    return {};
+  }));
+}
+
+// src/cached-summary.ts
 var CACHED_SUMMARY_MAX_IDLE_MS = 55 * 60 * 1e3;
 var SNIPPET_CHARS = 160;
 var pendingCompaction = null;
@@ -60924,8 +60938,8 @@ function takeCompactionNote(promptText) {
 function digest(text) {
   return createHash3("sha256").update(text).digest("hex");
 }
-function conversationDigestOf(messages) {
-  const api = piCodingAgent;
+async function conversationDigestOf(messages) {
+  const api = await hostPi();
   if (typeof api.convertToLlm !== "function" || typeof api.serializeConversation !== "function") return void 0;
   try {
     return digest(api.serializeConversation(api.convertToLlm(messages)));
@@ -63870,12 +63884,11 @@ function index_default(pi2) {
     const message = event.message;
     if (message?.role === "assistant" && isClaudeProvider(message.provider)) schedulePersistSharedSession(ctx2);
   });
-  pi2.on("session_before_compact", (event, ctx2) => {
+  pi2.on("session_before_compact", async (event, ctx2) => {
     const contextLength = piContextLength(ctx2.sessionManager);
     const session = sharedSession;
     const summarized = event.preparation.messagesToSummarize;
-    noteCompaction({
-      conversationDigest: conversationDigestOf(summarized),
+    const note = {
       reason: event.reason,
       isSplitTurn: event.preparation.isSplitTurn,
       boundary: describeBoundaryMessage(summarized[summarized.length - 1]),
@@ -63883,8 +63896,9 @@ function index_default(pi2) {
       // returns, so a cursor one short of Pi's context is still in sync.
       inSync: Boolean(session && !session.needsRebuild && contextLength !== void 0 && session.cursor >= contextLength - 1),
       at: Date.now()
-    });
+    };
     debug(`session_before_compact: reason=${event.reason} split=${event.preparation.isSplitTurn} summarize=${summarized.length} contextLength=${contextLength ?? "?"} cursor=${session?.cursor ?? "none"}`);
+    noteCompaction({ ...note, conversationDigest: await conversationDigestOf(summarized) });
   });
   pi2.on("session_compact", () => markHistoryRewrite("session_compact"));
   pi2.on("session_compact_failed", (event) => noteIdleCompactFailure(event));
@@ -63974,6 +63988,7 @@ export {
   restoreSharedSessionFromPi,
   scheduleToolUseTurnEnd,
   setConnectorCallAuditSink,
+  setHostPi,
   setSessionToolNaming,
   shouldRestorePersistedBridgeEntry,
   spawnClaudeCodeWithDiagnostics,

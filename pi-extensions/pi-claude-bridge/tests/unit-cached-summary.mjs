@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { __testSetBridgeIntegrityState, __testSetSdkQueryFactory, streamClaudeAgentSdk } from "../src/index.ts";
+import registerBridge, { __testSetBridgeIntegrityState, __testSetSdkQueryFactory, streamClaudeAgentSdk } from "../src/index.ts";
 import { setLastTopLevelRequest } from "../src/bridge-state.ts";
 import {
 	CACHED_SUMMARY_MAX_IDLE_MS,
@@ -75,14 +75,14 @@ async function collect(stream) {
 
 const SESSION = { sessionId: "11111111-2222-4333-8444-555555555555", cursor: 10, cwd: "/repo", accountProfileId: "a", claudeConfigDir: "/profiles/a" };
 
-function warmState({ idleMs = 60_000, lastModel = model.id } = {}) {
+async function warmState({ idleMs = 60_000, lastModel = model.id } = {}) {
 	__testSetBridgeIntegrityState({ sharedSession: { ...SESSION } });
 	recordSideQuestionBase({
 		model: model.id, cwd: "/repo", claudeConfigDir: "/profiles/a",
 		buildOptions: () => ({ model: model.id, cwd: "/repo", effort: "high", env: { CLAUDE_CONFIG_DIR: "/profiles/a" }, systemPrompt: { type: "preset", preset: "claude_code", snapshot: true }, mcpServers: { "custom-tools": {} }, includePartialMessages: true }),
 	});
 	setLastTopLevelRequest({ at: Date.now() - idleMs, model: lastModel, contextTokens: 200000, accountProfileId: "a", claudeConfigDir: "/profiles/a" });
-	noteCompaction({ conversationDigest: conversationDigestOf(SUMMARIZED), reason: "threshold", isSplitTurn: false, boundary: 'your reply that begins "hi"', inSync: true, at: Date.now() });
+	noteCompaction({ conversationDigest: await conversationDigestOf(SUMMARIZED), reason: "threshold", isSplitTurn: false, boundary: 'your reply that begins "hi"', inSync: true, at: Date.now() });
 }
 
 beforeEach(() => {
@@ -101,8 +101,8 @@ afterEach(() => {
 });
 
 describe("matching a summary request to its compaction", () => {
-	it("hashes the text Pi serializes for the summarized messages", () => {
-		const note = { conversationDigest: conversationDigestOf(SUMMARIZED), reason: "manual", isSplitTurn: false, boundary: "b", inSync: true, at: 0 };
+	it("hashes the text Pi serializes for the summarized messages", async () => {
+		const note = { conversationDigest: await conversationDigestOf(SUMMARIZED), reason: "manual", isSplitTurn: false, boundary: "b", inSync: true, at: 0 };
 		assert.ok(note.conversationDigest);
 		noteCompaction(note);
 		assert.equal(takeCompactionNote(initialPrompt), note);
@@ -111,6 +111,26 @@ describe("matching a summary request to its compaction", () => {
 		assert.equal(takeCompactionNote(initialPrompt.replace("hello", "goodbye")), null, "another conversation does not match");
 		noteCompaction(note);
 		assert.equal(takeCompactionNote("# Conversation\n[User]: hello"), null);
+	});
+});
+
+describe("noting a compaction", () => {
+	it("reads the session state when Pi raises the event, not after the serializer is there", async () => {
+		const handlers = new Map();
+		const pi = new Proxy({ on: (name, handler) => handlers.set(name, handler) }, { get: (target, key) => target[key] ?? (() => undefined) });
+		registerBridge(pi);
+		const messages = SUMMARIZED;
+		const sessionManager = { buildSessionContext: () => ({ messages }) };
+		const event = { reason: "manual", preparation: { messagesToSummarize: SUMMARIZED, isSplitTurn: false } };
+		__testSetBridgeIntegrityState({ sharedSession: { ...SESSION, cursor: messages.length } });
+		const noted = handlers.get("session_before_compact")(event, { sessionManager });
+		__testSetBridgeIntegrityState({ sharedSession: { ...SESSION, cursor: messages.length, needsRebuild: true } });
+		event.reason = "overflow";
+		await noted;
+		const note = takeCompactionNote(initialPrompt);
+		assert.equal(note?.inSync, true);
+		assert.equal(note.reason, "manual");
+		assert.equal(note.boundary, 'your reply that begins "hi"');
 	});
 });
 
@@ -201,7 +221,7 @@ describe("summary routing through the provider", () => {
 	}
 
 	it("writes the summary from the resumed session while the cache is warm", async () => {
-		warmState();
+		await warmState();
 		const observed = run([textMessages("## Goal\ncached summary")]);
 		const events = await collect(streamClaudeAgentSdk(model, summaryContext(initialPrompt), { cacheRetention: "none", sessionId: "pi-1" }));
 		assert.equal(observed.queries.length, 1);
@@ -236,7 +256,7 @@ describe("summary routing through the provider", () => {
 		["ends without a result", textMessages("## Goal\nhalf").slice(0, -1)],
 	]) {
 		it(`falls back to the one-shot summary when the resumed attempt ${name}`, async () => {
-			warmState();
+			await warmState();
 			const observed = run([first, textMessages("## Goal\none-shot summary")]);
 			const events = await collect(streamClaudeAgentSdk(model, summaryContext(initialPrompt), { cacheRetention: "none", sessionId: "pi-1" }));
 			assert.equal(observed.queries.length, 2);
@@ -255,7 +275,7 @@ describe("summary routing through the provider", () => {
 		writeFileSync(join(configDir, "claude-bridge.json"), JSON.stringify({ provider: { summaryModelOverrides: { [model.id]: { model: "claude-opus-5-5", effort: "high" } } } }));
 		try {
 			for (const contextTokens of [50_000, 900_000]) {
-				warmState();
+				await warmState();
 				setLastTopLevelRequest({ at: Date.now() - 60_000, model: model.id, contextTokens, accountProfileId: "a", claudeConfigDir: "/profiles/a" });
 				const observed = run([textMessages("## Goal\nx")]);
 				await collect(streamClaudeAgentSdk(model, summaryContext(initialPrompt), { cacheRetention: "none", sessionId: "pi-1" }));
@@ -268,11 +288,11 @@ describe("summary routing through the provider", () => {
 	});
 
 	it("takes the one-shot path when the cache is cold or the request is not the noted compaction's", async () => {
-		warmState({ idleMs: CACHED_SUMMARY_MAX_IDLE_MS + 60_000 });
+		await warmState({ idleMs: CACHED_SUMMARY_MAX_IDLE_MS + 60_000 });
 		let observed = run([textMessages("## Goal\nx")]);
 		await collect(streamClaudeAgentSdk(model, summaryContext(initialPrompt), { cacheRetention: "none", sessionId: "pi-1" }));
 		assert.equal(observed.queries[0].options.resume, undefined);
-		warmState();
+		await warmState();
 		observed = run([textMessages("## Goal\nx")]);
 		await collect(streamClaudeAgentSdk(model, summaryContext(initialPrompt.replace("hello", "a branch")), { cacheRetention: "none", sessionId: "branch-uuid" }));
 		assert.equal(observed.queries[0].options.resume, undefined);

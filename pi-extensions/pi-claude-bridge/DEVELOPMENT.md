@@ -2,6 +2,14 @@
 
 Implementation details for contributors. End-user setup, settings, and troubleshooting live in [`README.md`](./README.md).
 
+## Entry and bundle
+
+- **Pi loads `extensions/index.ts`, not the bundle** (`pi.extensions` in `package.json`). Pi maps the host packages (`@earendil-works/pi-*`, `typebox`) to its own running modules only in code its extension loader transpiles. The bundle is ESM with top-level await, which the loader leaves to Node, and Node resolves those imports from this package's `node_modules`. One static `import "@earendil-works/pi-coding-agent"` there put a second full Pi into every process. The entry imports `convertToLlm` and `serializeConversation`, passes them to the bundle's `setHostPi`, and then calls its default export.
+- **In `src/`, import only types from pi-coding-agent.** Take a function from `hostPi()` (`src/host-pi.ts`); a new one is added to the `HostPi` type and to the entry. `hostPi()` is async because without a hand-over (a host that loads the bundle itself) it imports the package's own copy on first use. `tests/unit-host-pi.mjs` fails when the built bundle imports the package statically.
+- `session_before_compact` therefore awaits the digest. Pi awaits the handler, but the session can change meanwhile, so the handler reads everything else first.
+- The entry calls `setHostPi` only if the bundle has it: Node caches a loaded bundle for the life of the process, so `/reload` after an update runs the new entry with the bundle the process started with.
+- `pi-ai` is still a static import, because `src/index.ts` needs its stream factory while it loads.
+
 ## Stream and tool-result handling
 
 - The bridge runs Claude Code through the Claude Agent SDK while Pi remains the owner of the visible TUI and tool execution.

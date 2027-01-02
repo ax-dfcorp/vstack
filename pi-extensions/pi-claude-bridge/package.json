@@ -13,7 +13,7 @@
   "license": "MIT",
   "pi": {
     "extensions": [
-      "./bundle/index.js"
+      "./extensions/index.ts"
     ],
     "image": "https://raw.githubusercontent.com/vanillagreencom/vstack/main/pi-extensions/pi-claude-bridge/assets/bridge-demo.png"
   },
@@ -241,6 +241,7 @@
   },
   "files": [
     "bundle/",
+    "extensions/",
     "src/",
     "assets/",
     "LICENSE",

@@ -33,9 +33,10 @@
 
 import type { AssistantMessageEvent, AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { Options, HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
-import * as piCodingAgent from "@earendil-works/pi-coding-agent";
+import type { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { createHash } from "crypto";
 import { debug } from "./debug.js";
+import { hostPi } from "./host-pi.js";
 
 /** A summary takes the cached path only if the conversation's last request started this recently (the cache lives 60 minutes from it). */
 export const CACHED_SUMMARY_MAX_IDLE_MS = 55 * 60 * 1000;
@@ -77,11 +78,11 @@ function digest(text: string): string {
 }
 
 /** Digest of the text Pi will put in `<conversation>` for these messages, or undefined when the host lacks the serializer (older Pi). */
-export function conversationDigestOf(messages: unknown[]): string | undefined {
-	const api = piCodingAgent as unknown as { convertToLlm?: (messages: unknown[]) => unknown[]; serializeConversation?: (messages: unknown[]) => string };
+export async function conversationDigestOf(messages: unknown[]): Promise<string | undefined> {
+	const api = await hostPi();
 	if (typeof api.convertToLlm !== "function" || typeof api.serializeConversation !== "function") return undefined;
 	try {
-		return digest(api.serializeConversation(api.convertToLlm(messages)));
+		return digest(api.serializeConversation(api.convertToLlm(messages as Parameters<typeof convertToLlm>[0])));
 	} catch (error) {
 		debug("conversationDigestOf failed:", error);
 		return undefined;

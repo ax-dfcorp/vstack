@@ -106,6 +106,7 @@ export { cancelScheduledSessionPersistence, restoreSharedSessionFromPi, shouldRe
 export { NATIVE_PROVIDER_UNSUPPORTED_MESSAGE, buildNativeProvider, claudeAuthSourceLabel, supportsNativeProvider } from "./native-provider.js";
 export { DEFAULT_STREAM_IDLE_TIMEOUT_MS, STREAM_IDLE_BACKOFF_HINT_MS, STREAM_IDLE_TIMEOUT_ENV, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, streamIdleTimeoutMsFromEnv, type StreamIdleTimeoutInfo, type StreamIdleWatchdog, type StreamIdleWatchdogState } from "./stream-idle-watchdog.js";
 export { ALLOWED_RATE_LIMIT_WARNING_UTILIZATION_THRESHOLD, formatAllowedRateLimitWarning, formatResetTimestamp, isUsageLimitMessage, normalizeRateLimitUtilization, resetTimestampMs, uniqueNonEmptyLines } from "./rate-limit.js";
+export { setHostPi, type HostPi } from "./host-pi.js";
 export { mapToolName } from "./tool-mapping.js";
 export { cancelScheduledToolUseEnd, endToolUseTurn, finalizeToolUseTurnFromMcpInvocation, noteChildExecutedToolResults, processAssistantMessage, processStreamEvent, reapStaleQueuedResults, scheduleToolUseTurnEnd } from "./assistant-stream.js";
 export {
@@ -2832,12 +2833,13 @@ export default function (pi: ExtensionAPI) {
 
 	// Which messages a compaction summarizes is known only here; the summary
 	// request that follows carries just the serialized text. See cached-summary.ts.
-	pi.on("session_before_compact", (event, ctx) => {
+	pi.on("session_before_compact", async (event, ctx) => {
 		const contextLength = piContextLength(ctx.sessionManager as unknown);
 		const session = sharedSession;
 		const summarized = event.preparation.messagesToSummarize;
-		noteCompaction({
-			conversationDigest: conversationDigestOf(summarized),
+		// Everything that can change is read here, before the digest's await. Pi
+		// awaits this handler, so the note is in place when the summary request comes.
+		const note = {
 			reason: event.reason,
 			isSplitTurn: event.preparation.isSplitTurn,
 			boundary: describeBoundaryMessage(summarized[summarized.length - 1]),
@@ -2845,8 +2847,9 @@ export default function (pi: ExtensionAPI) {
 			// returns, so a cursor one short of Pi's context is still in sync.
 			inSync: Boolean(session && !session.needsRebuild && contextLength !== undefined && session.cursor >= contextLength - 1),
 			at: Date.now(),
-		});
+		};
 		debug(`session_before_compact: reason=${event.reason} split=${event.preparation.isSplitTurn} summarize=${summarized.length} contextLength=${contextLength ?? "?"} cursor=${session?.cursor ?? "none"}`);
+		noteCompaction({ ...note, conversationDigest: await conversationDigestOf(summarized) });
 	});
 	pi.on("session_compact", () => markHistoryRewrite("session_compact"));
 	pi.on("session_compact_failed", (event) => noteIdleCompactFailure(event));
